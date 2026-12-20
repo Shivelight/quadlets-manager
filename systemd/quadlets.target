@@ -1,0 +1,5 @@
+[Unit]
+Description=All Quadlet Containers
+
+[Install]
+WantedBy=default.target

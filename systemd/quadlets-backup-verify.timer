@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly Quadlets Database Backup Verification Timer
+
+[Timer]
+OnCalendar=Sun *-*-* 03:45:00
+RandomizedDelaySec=10m
+Persistent=true
+Unit=quadlets-backup-verify.service
+
+[Install]
+WantedBy=timers.target

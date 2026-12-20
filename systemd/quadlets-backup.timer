@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Quadlets Database Backup Timer
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=quadlets-backup.service
+
+[Install]
+WantedBy=timers.target

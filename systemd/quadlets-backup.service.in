@@ -1,0 +1,15 @@
+[Unit]
+Description=Quadlets Database Backup
+After=quadlets.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO_DIR@
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=@MANAGER_DIR@/backup backup
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=default.target

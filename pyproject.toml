@@ -1,0 +1,8 @@
+[tool.pyrefly]
+project-includes = [
+    "**/*.py*",
+    "manager/quadlets",
+    "manager/backup",
+]
+python-platform = "linux"
+python-version = "3.12"
