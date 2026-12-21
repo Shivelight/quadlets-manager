@@ -2,5 +2,5 @@
 set -eu
 PATH="${HOME}/.local/bin:${PATH}"
 RESTIC_BIN="$(command -v restic || true)"
-[ -n "$RESTIC_BIN" ] || { echo "ERROR: restic not found (run ./manager/setup.sh --install-restic)" >&2; exit 1; }
+[ -n "$RESTIC_BIN" ] || { echo "ERROR: restic not found (run: quadlets setup tools restic)" >&2; exit 1; }
 exec podman unshare "$RESTIC_BIN" "$@"

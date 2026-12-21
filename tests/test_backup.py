@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Unit tests for manager/backup (no live containers or restic repos touched)."""
+"""Unit tests for manager/bin/_backup.py (no live containers or restic repos touched)."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 import subprocess
 import sys
@@ -15,13 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-_BACKUP_PATH = Path(__file__).resolve().parent / "backup"
-_loader = importlib.machinery.SourceFileLoader("backup", str(_BACKUP_PATH))
-_spec = importlib.util.spec_from_loader("backup", _loader)
-assert _spec is not None
-backup = importlib.util.module_from_spec(_spec)
-sys.modules["backup"] = backup
-_loader.exec_module(backup)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
+import _backup as backup
 
 
 class TestPureHelpers(unittest.TestCase):
@@ -818,11 +811,11 @@ class TestScheduleDisable(unittest.TestCase):
                 d.mkdir(parents=True, exist_ok=True)
 
             (systemd_src / "quadlets-backup.service.in").write_text(
-                "WorkingDirectory=@REPO_DIR@\nExecStart=@MANAGER_DIR@/backup backup\n",
+                "WorkingDirectory=@REPO_DIR@\nExecStart=@MANAGER_DIR@/bin/quadlets backup run\n",
                 encoding="utf-8",
             )
             (systemd_src / "quadlets-backup-verify.service.in").write_text(
-                "WorkingDirectory=@REPO_DIR@\nExecStart=@MANAGER_DIR@/backup verify\n",
+                "WorkingDirectory=@REPO_DIR@\nExecStart=@MANAGER_DIR@/bin/quadlets backup verify\n",
                 encoding="utf-8",
             )
             (systemd_src / "quadlets-backup.timer").write_text(
@@ -853,7 +846,7 @@ class TestScheduleDisable(unittest.TestCase):
                 encoding="utf-8"
             )
             self.assertIn(f"WorkingDirectory={repo}", rendered)
-            self.assertIn(f"ExecStart={mgr}/backup backup", rendered)
+            self.assertIn(f"ExecStart={mgr}/bin/quadlets backup run", rendered)
             self.assertEqual(
                 (systemd_user / "quadlets-backup.timer").resolve(),
                 (systemd_src / "quadlets-backup.timer").resolve(),

@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+## [0.3.0] - 2026-12-21
+
+- Remove `manager/setup.sh` and migrate provisioning, tool installation, symlinking, bash completion, and repo initialization into `quadlets setup` and `quadlets init`.
+- Shrink `manager/init.sh` to a version-pinned bootstrap downloader that unpacks `manager/` and hands off to `./manager/bin/quadlets init`.
+- Add `quadlets doctor` diagnostics for prerequisites, pinned tool versions, symlinks, systemd units, repo layout, secrets, and backup timers.
+
 ## [0.2.0] - 2026-12-21
 
 - Link `units/` to `~/.config/containers/systemd/quadlets` so unmanaged Quadlets can coexist in `~/.config/containers/systemd/`.

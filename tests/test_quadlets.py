@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""Unit tests for manager/bin/quadlets and its private modules (no live containers or network)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+MANAGER_DIR = Path(__file__).resolve().parent.parent
+BIN_DIR = MANAGER_DIR / "bin"
+sys.path.insert(0, str(BIN_DIR))
+
+import _common
+import _secrets
+import _setup
+import _update
+
+_loader = importlib.machinery.SourceFileLoader(
+    "quadlets_cli", str(BIN_DIR / "quadlets")
+)
+_spec = importlib.util.spec_from_loader("quadlets_cli", _loader)
+assert _spec is not None
+quadlets_cli = importlib.util.module_from_spec(_spec)
+sys.modules["quadlets_cli"] = quadlets_cli
+_loader.exec_module(quadlets_cli)
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        check=True,
+    )
+
+
+def _init_git_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init")
+    _git(path, "config", "user.email", "test@example.com")
+    _git(path, "config", "user.name", "Test User")
+
+
+def _build_release_dir(
+    root: Path, version: str, files: dict[str, str]
+) -> tuple[Path, str]:
+    tag = f"v{version}"
+    rel_dir = root / "releases" / tag
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    stage = root / f"stage-{tag}"
+    stage.mkdir(parents=True, exist_ok=True)
+    for rel, content in files.items():
+        p = stage / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    (stage / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+
+    tarball_name = f"quadlets-manager-{tag}.tar.gz"
+    tarball_path = rel_dir / tarball_name
+    with tarfile.open(tarball_path, "w:gz") as tf:
+        for item in sorted(stage.rglob("*")):
+            if item.is_file():
+                tf.add(item, arcname=item.relative_to(stage).as_posix())
+    digest = hashlib.sha256(tarball_path.read_bytes()).hexdigest()
+    (rel_dir / "SHA256SUMS").write_text(f"{digest}  {tarball_name}\n", encoding="utf-8")
+    return root / "releases", (root / "releases").as_uri()
+
+
+class TestSecretsSymlinkAndAudit(unittest.TestCase):
+    def test_tracked_secret_files_follows_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "public-repo"
+            priv = root / "private-secrets"
+            repo.mkdir()
+            (priv / ".git").mkdir(parents=True)
+            (priv / ".git" / "HEAD").write_text(
+                "ref: refs/heads/main\n", encoding="utf-8"
+            )
+            (priv / ".sops.yaml").write_text("creation_rules: []\n", encoding="utf-8")
+            (priv / ".env").write_text("enc\n", encoding="utf-8")
+            (priv / "backups" / "repo").mkdir(parents=True)
+            (priv / "backups" / "repo" / "remote.env").write_text(
+                "enc\n", encoding="utf-8"
+            )
+
+            secrets_link = repo / "secrets"
+            secrets_link.symlink_to(priv)
+
+            with mock.patch.object(_common, "SECRETS_DIR", secrets_link):
+                found = _secrets.tracked_secret_files()
+            rels = [str(p.relative_to(secrets_link)) for p in found]
+            self.assertEqual(rels, [".env", "backups/repo/remote.env"])
+
+    def test_is_separate_secrets_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "public-repo"
+            priv = root / "private-secrets"
+            _init_git_repo(repo)
+            _init_git_repo(priv)
+            (repo / "secrets").symlink_to(priv)
+
+            with (
+                mock.patch.object(_common, "SECRETS_DIR", repo / "secrets"),
+                mock.patch.object(_common, "REPO_DIR", repo),
+            ):
+                self.assertTrue(_secrets.is_separate_secrets_repo())
+
+            repo2 = root / "private-monorepo"
+            _init_git_repo(repo2)
+            (repo2 / "secrets").mkdir()
+            with (
+                mock.patch.object(_common, "SECRETS_DIR", repo2 / "secrets"),
+                mock.patch.object(_common, "REPO_DIR", repo2),
+            ):
+                self.assertFalse(_secrets.is_separate_secrets_repo())
+
+    def test_audit_detects_broken_symlink_and_tracked_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "public-repo"
+            _init_git_repo(repo)
+            (repo / ".gitignore").write_text("# Secrets\n/.env\n", encoding="utf-8")
+            (repo / ".env").write_text("FOO=bar\n", encoding="utf-8")
+            _git(repo, "add", "-f", ".env", ".gitignore")
+            _git(repo, "commit", "-m", "accidental commit")
+            (repo / "secrets").symlink_to(root / "does-not-exist")
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "SECRETS_DIR", repo / "secrets"),
+                mock.patch.object(_common, "GITIGNORE_FILE", repo / ".gitignore"),
+                mock.patch.object(_common, "find_sops", return_value="sops"),
+                mock.patch.object(
+                    _secrets,
+                    "discover_secret_section_files",
+                    return_value=[".env"],
+                ),
+                redirect_stdout(buf),
+            ):
+                rc = _secrets.cmd_secrets_audit(argparse.Namespace())
+
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("[BROKEN SYMLINK]", out)
+            self.assertIn("[TRACKED SECRET]", out)
+            self.assertIn("git rm --cached .env", out)
+
+
+class TestVersioningAndSelfUpdate(unittest.TestCase):
+    def test_semver_parsing(self) -> None:
+        self.assertEqual(_common.parse_semver("v1.2.3"), (1, 2, 3))
+        self.assertEqual(_common.parse_semver("0.10.2"), (0, 10, 2))
+        self.assertIsNone(_common.parse_semver("not-a-version"))
+
+    def test_checksum_verification_passes_and_rejects_mismatch(self) -> None:
+        payload = b"hello release"
+        good_digest = hashlib.sha256(payload).hexdigest()
+        sums = f"{good_digest}  quadlets-manager-v0.2.0.tar.gz\n"
+        _common.verify_sha256_sums(sums, "quadlets-manager-v0.2.0.tar.gz", payload)
+
+        with self.assertRaises(_common.CLIError):
+            _common.verify_sha256_sums(
+                sums, "quadlets-manager-v0.2.0.tar.gz", b"tampered"
+            )
+        with self.assertRaises(_common.CLIError):
+            _common.verify_sha256_sums(sums, "other.tar.gz", payload)
+
+    def test_update_checker_skips_source_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = Path(tmp) / "manager"
+            mgr.mkdir()
+            (mgr / "VERSION").write_text("0.1.0\n", encoding="utf-8")
+            (mgr / "release.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            err = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ, {"XDG_CACHE_HOME": str(Path(tmp) / "cache")}
+                ),
+                mock.patch.object(_common, "MANAGER_DIR", mgr),
+                mock.patch.object(_common, "VERSION_FILE", mgr / "VERSION"),
+                mock.patch.object(_update.sys.stderr, "isatty", return_value=True),
+                mock.patch.object(_update, "query_latest_release_version") as m_query,
+                redirect_stderr(err),
+            ):
+                _update.maybe_check_for_updates()
+            m_query.assert_not_called()
+            self.assertEqual(err.getvalue(), "")
+
+    def test_update_checker_notifies_and_uses_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = root / "manager"
+            mgr.mkdir()
+            (mgr / "VERSION").write_text("0.1.0\n", encoding="utf-8")
+            cache_dir = root / "cache"
+            cache_path = cache_dir / "quadlets" / "update-check.json"
+
+            err1 = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache_dir)}),
+                mock.patch.object(_common, "MANAGER_DIR", mgr),
+                mock.patch.object(_common, "VERSION_FILE", mgr / "VERSION"),
+                mock.patch.object(_update.time, "time", return_value=1000.0),
+                mock.patch.object(
+                    _update, "query_latest_release_version", return_value="0.2.0"
+                ) as m_query,
+                redirect_stderr(err1),
+                mock.patch.object(err1, "isatty", return_value=True),
+            ):
+                _update.maybe_check_for_updates()
+            m_query.assert_called_once()
+            self.assertIn("v0.1.0 -> v0.2.0", err1.getvalue())
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                cached["Shivelight/quadlets-manager"]["latest_version"], "0.2.0"
+            )
+
+            # Second check within TTL does not query network
+            err2 = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache_dir)}),
+                mock.patch.object(_common, "MANAGER_DIR", mgr),
+                mock.patch.object(_common, "VERSION_FILE", mgr / "VERSION"),
+                mock.patch.object(_update.time, "time", return_value=1060.0),
+                mock.patch.object(
+                    _update, "query_latest_release_version", return_value="0.2.0"
+                ) as m_query2,
+                redirect_stderr(err2),
+                mock.patch.object(err2, "isatty", return_value=True),
+            ):
+                _update.maybe_check_for_updates()
+            m_query2.assert_not_called()
+            self.assertIn("v0.1.0 -> v0.2.0", err2.getvalue())
+
+    def test_self_update_guards_dirty_tree_and_updates_verified_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "consumer"
+            mgr = repo / "manager"
+            _init_git_repo(repo)
+            mgr.mkdir()
+            (mgr / "VERSION").write_text("0.1.0\n", encoding="utf-8")
+            (mgr / "README.md").write_text("old\n", encoding="utf-8")
+            (mgr / "stale.txt").write_text("remove me\n", encoding="utf-8")
+            _git(repo, "add", "manager")
+            _git(repo, "commit", "-m", "Add manager v0.1.0")
+
+            # Dirty manager/ should be blocked without --force
+            (mgr / "README.md").write_text("dirty\n", encoding="utf-8")
+            args_dirty = argparse.Namespace(version="0.2.0", force=False, commit=False)
+            with (
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "MANAGER_DIR", mgr),
+                mock.patch.object(_common, "VERSION_FILE", mgr / "VERSION"),
+                self.assertRaises(_common.CLIError) as ctx,
+            ):
+                _update.cmd_self_update(args_dirty)
+            self.assertIn("uncommitted changes", str(ctx.exception))
+
+            # Clean tree + verified release tarball updates manager/ and removes stale files
+            _git(repo, "checkout", "--", "manager/README.md")
+            _, releases_uri = _build_release_dir(
+                root,
+                "0.2.0",
+                {
+                    "README.md": "new v0.2.0\n",
+                    "bin/quadlets": "#!/usr/bin/env python3\n",
+                    "bin/_common.py": "# internal\n",
+                },
+            )
+            fake_bin = root / "local-bin"
+            fake_data = root / "local-share"
+            args_ok = argparse.Namespace(version="v0.2.0", force=False, commit=True)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "XDG_CACHE_HOME": str(root / "cache"),
+                        "XDG_DATA_HOME": str(fake_data),
+                        "QUADLETS_BIN_DIR": str(fake_bin),
+                    },
+                ),
+                mock.patch.object(_common, "RELEASES_BASE_URL", releases_uri),
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "MANAGER_DIR", mgr),
+                mock.patch.object(_common, "BIN_DIR", mgr / "bin"),
+                mock.patch.object(_common, "VERSION_FILE", mgr / "VERSION"),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = _update.cmd_self_update(args_ok)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                (mgr / "VERSION").read_text(encoding="utf-8").strip(), "0.2.0"
+            )
+            self.assertEqual(
+                (mgr / "README.md").read_text(encoding="utf-8"), "new v0.2.0\n"
+            )
+            self.assertFalse((mgr / "stale.txt").exists())
+            self.assertTrue(
+                (fake_data / "bash-completion" / "completions" / "quadlets").is_file()
+            )
+            log = _git(repo, "log", "-n", "1", "--format=%s").stdout.decode().strip()
+            self.assertEqual(log, "Update quadlets-manager to v0.2.0")
+
+
+class TestSetupToolsAndLinks(unittest.TestCase):
+    def test_install_release_binary_idempotency_and_force(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake_sops = bin_dir / "sops"
+            fake_sops.write_text("#!/bin/sh\necho 'sops 3.13.3 (latest)'\n")
+            fake_sops.chmod(0o755)
+
+            payload = b"#!/bin/sh\necho 'sops 3.13.3 (latest)'\n"
+            digest = hashlib.sha256(payload).hexdigest()
+            sums = f"{digest}  sops-v3.13.3.linux.arm64\n".encode()
+
+            buf_skip = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"QUADLETS_BIN_DIR": str(bin_dir)}),
+                mock.patch.object(_common, "fetch_bytes") as m_fetch,
+                redirect_stdout(buf_skip),
+            ):
+                _setup.install_release_binary(
+                    "sops",
+                    "3.13.3",
+                    "https://example.invalid",
+                    "sops-v3.13.3.linux.arm64",
+                    "https://example.invalid/checksums.txt",
+                    force=False,
+                )
+            m_fetch.assert_not_called()
+            self.assertIn("already at v3.13.3", buf_skip.getvalue())
+            self.assertNotIn("Installed:", buf_skip.getvalue())
+
+            buf_force = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"QUADLETS_BIN_DIR": str(bin_dir)}),
+                mock.patch.object(
+                    _common, "fetch_bytes", side_effect=[payload, sums]
+                ) as m_fetch2,
+                redirect_stdout(buf_force),
+            ):
+                _setup.install_release_binary(
+                    "sops",
+                    "3.13.3",
+                    "https://example.invalid",
+                    "sops-v3.13.3.linux.arm64",
+                    "https://example.invalid/checksums.txt",
+                    force=True,
+                )
+            self.assertEqual(m_fetch2.call_count, 2)
+            self.assertIn("Installed:", buf_force.getvalue())
+
+    def test_link_bins_skips_private_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_bin = root / "manager" / "bin"
+            dst_bin = root / "local-bin"
+            src_bin.mkdir(parents=True)
+            for name, mode in (
+                ("quadlets", 0o755),
+                ("restic-unshare", 0o755),
+                ("_backup.py", 0o755),
+                ("_common.py", 0o644),
+                ("helper.py", 0o755),
+            ):
+                f = src_bin / name
+                f.write_text("#!/bin/sh\n", encoding="utf-8")
+                f.chmod(mode)
+
+            with (
+                mock.patch.dict(os.environ, {"QUADLETS_BIN_DIR": str(dst_bin)}),
+                mock.patch.object(_common, "BIN_DIR", src_bin),
+                redirect_stdout(io.StringIO()),
+            ):
+                _setup.link_bins()
+
+            linked = sorted(p.name for p in dst_bin.iterdir())
+            self.assertEqual(linked, ["quadlets", "restic-unshare"])
+            self.assertEqual(
+                (dst_bin / "quadlets").resolve(), (src_bin / "quadlets").resolve()
+            )
+
+    def test_link_quadlets_migrates_legacy_symlink_and_unlink_preserves_unmanaged(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xdg_cfg = root / "config"
+            bin_dir = root / "local-bin"
+            repo = root / "repo"
+            units = repo / "units"
+            sysd_src = repo / "manager" / "systemd"
+            src_bin = repo / "manager" / "bin"
+            units.mkdir(parents=True)
+            sysd_src.mkdir(parents=True)
+            src_bin.mkdir(parents=True)
+            (sysd_src / "quadlets.target").write_text("[Unit]\n", encoding="utf-8")
+            q = src_bin / "quadlets"
+            q.write_text("#!/bin/sh\n", encoding="utf-8")
+            q.chmod(0o755)
+
+            # Simulate legacy top-level symlink ~/.config/containers/systemd -> units
+            legacy_sdir = xdg_cfg / "containers" / "systemd"
+            legacy_sdir.parent.mkdir(parents=True)
+            legacy_sdir.symlink_to(units)
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "XDG_CONFIG_HOME": str(xdg_cfg),
+                        "QUADLETS_BIN_DIR": str(bin_dir),
+                    },
+                ),
+                mock.patch.object(_common, "UNITS_DIR", units),
+                mock.patch.object(_common, "SYSTEMD_SRC_DIR", sysd_src),
+                mock.patch.object(_common, "BIN_DIR", src_bin),
+                mock.patch.object(_common, "run"),
+                redirect_stdout(io.StringIO()),
+            ):
+                _setup.link_quadlets(reload_systemd=True)
+
+                self.assertTrue(legacy_sdir.is_dir() and not legacy_sdir.is_symlink())
+                self.assertTrue((legacy_sdir / "quadlets").is_symlink())
+                self.assertEqual((legacy_sdir / "quadlets").resolve(), units.resolve())
+
+                # Add an unmanaged quadlet sibling and verify unlink keeps it intact
+                unmanaged = legacy_sdir / "workspaces"
+                unmanaged.mkdir()
+                _setup.cmd_setup_unlink(argparse.Namespace())
+                self.assertFalse((legacy_sdir / "quadlets").exists())
+                self.assertTrue(unmanaged.is_dir())
+
+    def test_install_completion_writes_expected_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "share"
+            with (
+                mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(data_dir)}),
+                mock.patch.object(_common, "REPO_DIR", root / "repo"),
+                redirect_stdout(io.StringIO()),
+            ):
+                _setup.install_completion()
+            comp = data_dir / "bash-completion" / "completions" / "quadlets"
+            text = comp.read_text(encoding="utf-8")
+            for kw in (
+                "init",
+                "setup",
+                "doctor",
+                "tools",
+                "link",
+                "unlink",
+                "completion",
+            ):
+                self.assertIn(kw, text)
+
+
+class TestCliParser(unittest.TestCase):
+    def test_setup_and_new_top_level_commands(self) -> None:
+        parser = quadlets_cli.build_parser()
+
+        a = parser.parse_args(["setup"])
+        self.assertEqual(a.command, "setup")
+        self.assertIsNone(a.setup_command)
+        self.assertFalse(a.start)
+        self.assertFalse(a.tools)
+
+        a = parser.parse_args(["setup", "--start", "--tools", "--force"])
+        self.assertTrue(a.start)
+        self.assertTrue(a.tools)
+        self.assertTrue(a.force)
+
+        a = parser.parse_args(["setup", "tools", "age", "sops", "--force"])
+        self.assertEqual(a.setup_command, "tools")
+        self.assertEqual(a.tools, ["age", "sops"])
+        self.assertTrue(a.force)
+
+        for subcmd in ("link", "unlink", "completion"):
+            a = parser.parse_args(["setup", subcmd])
+            self.assertEqual(a.setup_command, subcmd)
+
+        for cmd in ("init", "doctor"):
+            a = parser.parse_args([cmd])
+            self.assertEqual(a.command, cmd)
+
+
+if __name__ == "__main__":
+    unittest.main()

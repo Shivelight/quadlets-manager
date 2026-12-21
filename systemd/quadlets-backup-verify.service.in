@@ -6,7 +6,7 @@ After=quadlets.target
 Type=oneshot
 WorkingDirectory=@REPO_DIR@
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=@MANAGER_DIR@/backup verify
+ExecStart=@MANAGER_DIR@/bin/quadlets backup verify
 StandardOutput=journal
 StandardError=journal
 TimeoutStartSec=3600

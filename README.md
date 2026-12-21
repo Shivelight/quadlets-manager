@@ -4,10 +4,10 @@ An opinionated management toolkit for rootless Podman Quadlets (`systemd --user`
 
 ## Features
 
-- Unified `quadlets` CLI for services, logs, dry-runs, and container auto-updates
-- Host reprovisioning script (`setup.sh`) for tools, symlinks, Podman secrets, and bash completion
+- Unified `quadlets` CLI for services, logs, dry-runs, diagnostics (`quadlets doctor`), and container auto-updates
+- Built-in host provisioning (`quadlets setup`) for pinned tools (`age`, `sops`, `restic`), symlinks, Podman secrets, timers, and bash completion
 - SOPS + age secrets workflow supporting committed `secrets/`, symlinks, or submodules
-- Database backup and restore engine (`backup`) powered by `restic` with automated systemd timers
+- Database backup and restore engine (`quadlets backup` / `quadlets restore`) powered by `restic` with automated systemd timers
 - Self-updating (`quadlets self-update`)
 
 ## Requirements
@@ -16,7 +16,7 @@ An opinionated management toolkit for rootless Podman Quadlets (`systemd --user`
 - Podman 5.0+ (for Quadlets drop-ins)
 - Python 3.12+
 - `git`
-- `age`, `sops`, and `restic` (optional, installable via `./manager/setup.sh --install-tools`)
+- `age`, `sops`, and `restic` (optional, installable via `./manager/bin/quadlets setup tools`)
 
 ### Tested Environment
 
@@ -41,8 +41,8 @@ This scaffolds the repository layout, installs `manager/`, and walks through you
 git clone <your-quadlets-repo> ~/quadlets
 cd ~/quadlets
 # Restore ~/.config/sops/age/keys.txt (and clone your private secrets repo if using a symlink)
-./manager/setup.sh --install-tools
-./manager/setup.sh --start
+./manager/bin/quadlets setup --tools --start
+quadlets doctor
 ```
 
 ## Updating
@@ -71,8 +71,7 @@ AI tools were used to assist in this repository. The ideas, design, and implemen
 I focused on keeping the code clean, especially the Python scripts. The shell scripts are likely not idiomatic, ugly, or straight-up bad, since Bash/Shell isn't my strongest area.
 
 All slop is my own, with the exception of these vibecoded files:
-- `test_backup.py`
-- `test_quadlets.py`
+- `tests/`
 
 <sup><sub>nobody has time to write tests</sub></sup>
 

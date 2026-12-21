@@ -24,7 +24,8 @@ from collections.abc import Generator, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, Protocol, TypeGuard, get_args
 
-MANAGER_DIR = Path(__file__).resolve().parent
+BIN_DIR = Path(__file__).resolve().parent
+MANAGER_DIR = BIN_DIR.parent
 REPO_DIR = MANAGER_DIR.parent
 UNITS_DIR = REPO_DIR / "units"
 ENV_FILE = REPO_DIR / ".env"
@@ -187,7 +188,7 @@ def find_restic() -> str:
     if local_bin.is_file() and os.access(local_bin, os.X_OK):
         return str(local_bin)
     raise BackupError(
-        "Required command not found: restic (run: ./manager/setup.sh --install-restic)"
+        "Required command not found: restic (run: quadlets setup tools restic)"
     )
 
 
@@ -2527,9 +2528,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     configure_logging()
-    raw_argv = list(sys.argv[1:])
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     if not raw_argv:
         parser._action_groups.reverse()

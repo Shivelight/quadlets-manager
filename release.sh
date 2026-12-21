@@ -21,15 +21,20 @@ EOF
 }
 
 extract_changelog_notes() {
-    local ver="$1" file="$2"
+    local section="$1" file="$2"
     [[ -f "$file" ]] || return 1
-    awk -v ver="$ver" '
+    awk -v sec="$section" '
         BEGIN { found = 0 }
         /^##[[:space:]]+/ {
             if (found) exit 0
             line = $0
             sub(/^##[[:space:]]+/, "", line)
-            if (line ~ ("^(\\[)?v?" ver "(\\]|[[:space:]]|$)")) {
+            if (sec == "Unreleased") {
+                if (tolower(line) ~ /^(\[)?unreleased(\]|[[:space:]]|$)/) {
+                    found = 1
+                    next
+                }
+            } else if (line ~ ("^(\\[)?v?" sec "(\\]|[[:space:]]|$)")) {
                 found = 1
                 next
             }
@@ -37,6 +42,25 @@ extract_changelog_notes() {
         found { print }
         END { if (!found) exit 1 }
     ' "$file" | sed -e '/./,$!d' -e ':a' -e '/^\n*$/{$d;N;ba' -e '}'
+}
+
+promote_unreleased_changelog() {
+    local ver="$1" rel_date="$2" src="$3" dst="$4"
+    awk -v ver="$ver" -v rel_date="$rel_date" '
+        BEGIN { done = 0 }
+        !done && /^##[[:space:]]+/ {
+            line = $0
+            sub(/^##[[:space:]]+/, "", line)
+            if (tolower(line) ~ /^(\[)?unreleased(\]|[[:space:]]|$)/) {
+                print "## [Unreleased]"
+                print ""
+                print "## [" ver "] - " rel_date
+                done = 1
+                next
+            }
+        }
+        { print }
+    ' "$src" > "$dst"
 }
 
 BUMP=""
@@ -106,14 +130,13 @@ if [[ "$DRY_RUN" != "1" ]]; then
 fi
 
 echo "==> Running validation checks..."
-bash -n "$MANAGER_DIR/setup.sh" "$MANAGER_DIR/init.sh" "$MANAGER_DIR/release.sh"
-python3 -m unittest discover -s "$MANAGER_DIR" -p 'test_*.py'
+bash -n "$MANAGER_DIR/init.sh" "$MANAGER_DIR/release.sh"
+python3 -m unittest discover -s "$MANAGER_DIR/tests" -p 'test_*.py'
 
 PY_FILES=(
-    "$MANAGER_DIR/quadlets"
-    "$MANAGER_DIR/backup"
-    "$MANAGER_DIR/test_backup.py"
-    "$MANAGER_DIR/test_quadlets.py"
+    "$MANAGER_DIR/bin/quadlets"
+    "$MANAGER_DIR"/bin/_*.py
+    "$MANAGER_DIR"/tests/test_*.py
 )
 if command -v ruff >/dev/null 2>&1; then
     ruff check "${PY_FILES[@]}"
@@ -130,9 +153,15 @@ DIST_DIR="$TMP_ROOT/dist"
 NOTES_FILE="$TMP_ROOT/release-notes.md"
 mkdir -p "$STAGE_DIR" "$DIST_DIR"
 
-if ! extract_changelog_notes "$NEW_VERSION" "$CHANGELOG_FILE" > "$NOTES_FILE" || [[ ! -s "$NOTES_FILE" ]]; then
-    echo "ERROR: no release notes found for ${NEW_VERSION} in manager/CHANGELOG.md." >&2
-    echo "       Add a '## [${NEW_VERSION}]' section to manager/CHANGELOG.md before releasing." >&2
+RELEASE_DATE="$(date +%Y-%m-%d)"
+PROMOTE_UNRELEASED=0
+if extract_changelog_notes "$NEW_VERSION" "$CHANGELOG_FILE" > "$NOTES_FILE" && [[ -s "$NOTES_FILE" ]]; then
+    :
+elif extract_changelog_notes "Unreleased" "$CHANGELOG_FILE" > "$NOTES_FILE" && [[ -s "$NOTES_FILE" ]]; then
+    PROMOTE_UNRELEASED=1
+else
+    echo "ERROR: no release notes found for ${NEW_VERSION} or [Unreleased] in manager/CHANGELOG.md." >&2
+    echo "       Add entries under '## [Unreleased]' in manager/CHANGELOG.md before releasing." >&2
     exit 1
 fi
 
@@ -144,10 +173,13 @@ tar -C "$MANAGER_DIR" \
     --exclude='*.pyc' \
     --exclude='init.sh' \
     --exclude='release.sh' \
-    --exclude='test_*.py' \
+    --exclude='tests' \
     --exclude='pyproject.toml' \
     -cf - . | tar -C "$STAGE_DIR" -xf -
 printf "%s\n" "$NEW_VERSION" > "$STAGE_DIR/VERSION"
+if [[ "$PROMOTE_UNRELEASED" == "1" ]]; then
+    promote_unreleased_changelog "$NEW_VERSION" "$RELEASE_DATE" "$CHANGELOG_FILE" "$STAGE_DIR/CHANGELOG.md"
+fi
 
 tar -C "$STAGE_DIR" -czf "$DIST_DIR/$TARBALL" .
 ( cd "$DIST_DIR" && sha256sum "$TARBALL" > SHA256SUMS )
@@ -155,7 +187,11 @@ tar -C "$STAGE_DIR" -czf "$DIST_DIR/$TARBALL" .
 if [[ "$DRY_RUN" == "1" ]]; then
     echo ""
     echo "==> Dry run succeeded! Release artifact preview:"
-    echo "--- Release notes ($TAG) ---"
+    if [[ "$PROMOTE_UNRELEASED" == "1" ]]; then
+        echo "--- Release notes ($TAG, promoted from [Unreleased]) ---"
+    else
+        echo "--- Release notes ($TAG) ---"
+    fi
     cat "$NOTES_FILE"
     echo "--- Tarball contents ($TARBALL) ---"
     tar -tzf "$DIST_DIR/$TARBALL" | sort
@@ -164,9 +200,14 @@ if [[ "$DRY_RUN" == "1" ]]; then
     exit 0
 fi
 
-echo "==> Bumping manager/VERSION to ${NEW_VERSION} and committing..."
+echo "==> Bumping manager/VERSION, manager/init.sh, and manager/CHANGELOG.md to ${NEW_VERSION} and committing..."
 printf "%s\n" "$NEW_VERSION" > "$VERSION_FILE"
-git -C "$REPO_DIR" add manager/VERSION
+sed -i "s/^MANAGER_VERSION=.*/MANAGER_VERSION=\"${NEW_VERSION}\"/" "$MANAGER_DIR/init.sh"
+if [[ "$PROMOTE_UNRELEASED" == "1" ]]; then
+    promote_unreleased_changelog "$NEW_VERSION" "$RELEASE_DATE" "$CHANGELOG_FILE" "$TMP_ROOT/CHANGELOG.md"
+    mv "$TMP_ROOT/CHANGELOG.md" "$CHANGELOG_FILE"
+fi
+git -C "$REPO_DIR" add manager/VERSION manager/init.sh manager/CHANGELOG.md
 if ! git -C "$REPO_DIR" diff --cached --quiet; then
     git -C "$REPO_DIR" commit -m "Release quadlets-manager ${TAG}"
 fi

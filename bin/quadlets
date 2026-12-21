@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Management CLI for rootless Podman Quadlets, sops secrets, and database backups."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+import _backup
+import _common
+import _doctor
+import _secrets
+import _setup
+import _update
+
+# ---------------------------------------------------------------------------
+# Quadlet & service commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_reload(_args: argparse.Namespace) -> int:
+    _common.run(["systemctl", "--user", "daemon-reload"])
+    print("Reloaded systemd user daemon.")
+    return 0
+
+
+def cmd_dryrun(_args: argparse.Namespace) -> int:
+    _common.run([_common.find_quadlet_bin(), "-dryrun", "-user"])
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    print("==> Systemd User Services:")
+    _common.run(
+        [
+            "systemctl",
+            "--user",
+            "list-units",
+            "*.service",
+            "--state=running,active,activating,failed",
+            "--no-pager",
+        ],
+        check=False,
+    )
+    print("\n==> Podman Containers:")
+    _common.run(
+        [
+            "podman",
+            "ps",
+            "--format",
+            "table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.Ports}}",
+        ]
+    )
+    return 0
+
+
+def cmd_ps(_args: argparse.Namespace) -> int:
+    _common.run(["podman", "ps"])
+    return 0
+
+
+def cmd_unit_action(args: argparse.Namespace) -> int:
+    unit = (
+        _common.normalize_service(args.service) if args.service else "quadlets.target"
+    )
+    _common.run(["systemctl", "--user", args.command, unit])
+    return 0
+
+
+def cmd_update(_args: argparse.Namespace) -> int:
+    _common.run(["podman", "auto-update"])
+    return 0
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    cmd = ["journalctl", "--user", "-u", _common.normalize_service(args.service)]
+    if args.lines is not None:
+        cmd.extend(["-n", str(args.lines)])
+    if not args.no_follow:
+        cmd.append("-f")
+    _common.run(cmd)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI parser & entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="quadlets",
+        description="Rootless Podman Quadlets management (services, sops secrets, and database backups).",
+    )
+    parser.add_argument(
+        "--version",
+        "-V",
+        action="version",
+        version=f"quadlets {_common.get_local_version()}",
+    )
+    sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
+
+    sub.add_parser(
+        "init",
+        help="Interactively initialize a new Quadlets repository (scaffolding, secrets, local backup).",
+    )
+
+    p_setup = sub.add_parser(
+        "setup",
+        help="Provision host (symlinks, lingering, secrets, CLI, completion, timers) or run wiring subcommands.",
+    )
+    p_setup.add_argument(
+        "--start",
+        action="store_true",
+        help="Start quadlets.target after provisioning.",
+    )
+    p_setup.add_argument(
+        "--tools",
+        action="store_true",
+        help="Install/update pinned age, sops, and restic binaries before provisioning.",
+    )
+    p_setup.add_argument(
+        "--force",
+        "-f",
+        action="store_true",
+        help="Force re-downloading tool binaries when combined with --tools.",
+    )
+    setup_sub = p_setup.add_subparsers(
+        title="subcommands",
+        dest="setup_command",
+        metavar="<subcommand>",
+        required=False,
+    )
+    p_tools = setup_sub.add_parser(
+        "tools",
+        help="Idempotently install/update pinned age, sops, and restic binaries.",
+    )
+    p_tools.add_argument(
+        "tools",
+        nargs="*",
+        choices=_setup.ALL_TOOLS,
+        help="Specific tool(s) to install (default: all).",
+    )
+    p_tools.add_argument(
+        "--force",
+        "-f",
+        action="store_true",
+        help="Re-download even if already at the pinned version.",
+    )
+    setup_sub.add_parser(
+        "link",
+        help="Link units/, quadlets.target, and manager/bin/* symlinks, and reload systemd.",
+    )
+    setup_sub.add_parser(
+        "unlink",
+        help="Remove Quadlet and quadlets.target symlinks (preserves unmanaged Quadlets).",
+    )
+    setup_sub.add_parser(
+        "completion",
+        help="Install or refresh bash completion for the quadlets CLI.",
+    )
+
+    sub.add_parser(
+        "doctor",
+        help="Check host prerequisites, pinned tools, symlinks, repo layout, secrets, and backup timers.",
+    )
+    sub.add_parser("reload", help="Trigger systemd generator to recompile quadlets.")
+    sub.add_parser(
+        "dryrun", help="Test quadlet syntax and inspect generated systemd units."
+    )
+    sub.add_parser(
+        "status", help="Show systemd container units and running Podman containers."
+    )
+    sub.add_parser("ps", help="List running Podman containers.")
+    sub.add_parser(
+        "update",
+        help="Pull updated images and restart containers via podman auto-update.",
+    )
+
+    for action in ("start", "stop", "restart"):
+        p = sub.add_parser(
+            action, help=f"{action.capitalize()} quadlets.target or a specific service."
+        )
+        p.add_argument(
+            "service",
+            nargs="?",
+            help="Optional service name (default: quadlets.target).",
+        )
+
+    p_logs = sub.add_parser(
+        "logs", help="Tail systemd user logs for a service (e.g. quadlets logs caddy)."
+    )
+    p_logs.add_argument(
+        "service", help="Service name (with or without .service suffix)."
+    )
+    p_logs.add_argument(
+        "-n", "--lines", type=int, help="Number of recent log lines to show."
+    )
+    p_logs.add_argument(
+        "--no-follow", action="store_true", help="Print logs without following."
+    )
+
+    p_sec = sub.add_parser(
+        "secrets", help="Manage .env, Podman secrets vault, and sops-encrypted backups."
+    )
+    sec_sub = p_sec.add_subparsers(
+        title="commands", dest="secrets_command", metavar="<command>", required=True
+    )
+    sec_sub.add_parser("sync", help="Sync secrets from .env into Podman secrets vault.")
+
+    p_enc = sec_sub.add_parser(
+        "encrypt", help="Encrypt plaintext secrets into secrets/."
+    )
+    p_enc.add_argument(
+        "--force", "-f", action="store_true", help="Overwrite a newer encrypted copy."
+    )
+
+    p_dec = sec_sub.add_parser(
+        "decrypt", help="Decrypt secrets/ to plaintext paths and sync to Podman vault."
+    )
+    p_dec.add_argument(
+        "--force", "-f", action="store_true", help="Overwrite local plaintext edits."
+    )
+
+    p_add = sec_sub.add_parser(
+        "add", help="Track and encrypt one secret file into secrets/."
+    )
+    p_add.add_argument(
+        "file", help="Path to secret file (relative to repo or inside repo)."
+    )
+    p_add.add_argument(
+        "--force", "-f", action="store_true", help="Overwrite a newer encrypted copy."
+    )
+
+    sec_sub.add_parser(
+        "audit", help="Audit gitignored/untracked secrets and detect drift."
+    )
+
+    p_bkp = sub.add_parser(
+        "backup",
+        help="Database backup operations (run, list, verify, repos, targets, inspect, schedule, restore).",
+        add_help=False,
+    )
+    p_bkp.add_argument("backup_args", nargs=argparse.REMAINDER)
+
+    p_rst = sub.add_parser(
+        "restore",
+        help="Restore database target(s) interactively or via CLI flags (shortcut for `quadlets backup restore`).",
+        add_help=False,
+    )
+    p_rst.add_argument("restore_args", nargs=argparse.REMAINDER)
+
+    p_su = sub.add_parser(
+        "self-update",
+        help="Download and verify a GitHub Release tarball into manager/.",
+    )
+    p_su.add_argument(
+        "--version",
+        help="Specific release version (e.g. v0.2.0; default: latest GitHub Release).",
+    )
+    p_su.add_argument(
+        "--force",
+        "-f",
+        action="store_true",
+        help="Overwrite even if already at target version or manager/ has local edits.",
+    )
+    p_su.add_argument(
+        "--commit",
+        action="store_true",
+        help="Automatically commit the updated manager/ directory.",
+    )
+
+    return parser
+
+
+def main() -> int:
+    raw_argv = list(sys.argv[1:])
+    try:
+        if raw_argv and raw_argv[0] == "backup":
+            return _backup.main(raw_argv[1:])
+        if raw_argv and raw_argv[0] == "restore":
+            return _backup.main(["restore", *raw_argv[1:]])
+
+        parser = build_parser()
+        if not raw_argv:
+            parser._action_groups.reverse()
+            parser.print_help()
+            return 0
+        if raw_argv == ["secrets"]:
+            parser.parse_args(["secrets", "--help"])
+            return 0
+
+        args = parser.parse_args(raw_argv)
+        if args.command == "secrets":
+            sec_handlers = {
+                "sync": _secrets.cmd_secrets_sync,
+                "encrypt": _secrets.cmd_secrets_encrypt,
+                "decrypt": _secrets.cmd_secrets_decrypt,
+                "add": _secrets.cmd_secrets_add,
+                "audit": _secrets.cmd_secrets_audit,
+            }
+            return sec_handlers[args.secrets_command](args)
+
+        if args.command == "setup":
+            setup_handlers = {
+                None: _setup.cmd_setup,
+                "tools": _setup.cmd_setup_tools,
+                "link": _setup.cmd_setup_link,
+                "unlink": _setup.cmd_setup_unlink,
+                "completion": _setup.cmd_setup_completion,
+            }
+            return setup_handlers[args.setup_command](args)
+
+        handlers = {
+            "init": _setup.cmd_init,
+            "doctor": _doctor.cmd_doctor,
+            "reload": cmd_reload,
+            "dryrun": cmd_dryrun,
+            "status": cmd_status,
+            "ps": cmd_ps,
+            "start": cmd_unit_action,
+            "stop": cmd_unit_action,
+            "restart": cmd_unit_action,
+            "update": cmd_update,
+            "logs": cmd_logs,
+            "self-update": _update.cmd_self_update,
+        }
+        rc = handlers[args.command](args)
+        if args.command not in {"self-update", "init", "doctor"}:
+            _update.maybe_check_for_updates()
+        return rc
+    except _common.CLIError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nAborted.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
