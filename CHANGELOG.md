@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.0] - 2026-12-21
+
+- Link `units/` to `~/.config/containers/systemd/quadlets` so unmanaged Quadlets can coexist in `~/.config/containers/systemd/`.
+- Install `age` and `age-keygen` (`v1.4.0`) from official GitHub releases.
+- Make `--install-tools` / `--install-*` idempotent by skipping binaries already at the pinned version (pass `--force` to reinstall).
+
 ## [0.1.0] - 2026-12-19
 
 - Initial versioned release of `quadlets`, `setup.sh`, and `backup` script.

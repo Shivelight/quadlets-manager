@@ -58,8 +58,12 @@ def xdg_cache_home() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
 
 
-def systemd_link() -> Path:
+def systemd_containers_dir() -> Path:
     return xdg_config_home() / "containers" / "systemd"
+
+
+def systemd_link() -> Path:
+    return systemd_containers_dir() / "quadlets"
 
 
 def systemd_user_dir() -> Path:
@@ -216,10 +220,19 @@ def cmd_install(_args: argparse.Namespace) -> int:
 
 
 def cmd_link(_args: argparse.Namespace) -> int:
+    sdir = systemd_containers_dir()
     link_path = systemd_link()
     user_dir = systemd_user_dir()
-    link_path.parent.mkdir(parents=True, exist_ok=True)
+    sdir.parent.mkdir(parents=True, exist_ok=True)
     user_dir.mkdir(parents=True, exist_ok=True)
+
+    # LEGACY: Migrate old top-level symlink (~/.config/containers/systemd -> units)
+    # into a directory so unmanaged quadlets can coexist. Safe to remove once migrated.
+    if sdir.is_symlink():
+        sdir.unlink()
+    elif sdir.exists() and not sdir.is_dir():
+        raise CLIError(f"Refusing to overwrite non-directory path: {sdir}")
+    sdir.mkdir(parents=True, exist_ok=True)
 
     if link_path.is_symlink() or link_path.exists():
         if link_path.is_dir() and not link_path.is_symlink():
@@ -240,10 +253,19 @@ def cmd_link(_args: argparse.Namespace) -> int:
 
 
 def cmd_unlink(_args: argparse.Namespace) -> int:
+    sdir = systemd_containers_dir()
     link_path = systemd_link()
-    if link_path.is_symlink():
+    # LEGACY: Remove old top-level symlink (~/.config/containers/systemd -> units).
+    if sdir.is_symlink():
+        sdir.unlink()
+        print(f"Removed {sdir}")
+    elif link_path.is_symlink():
         link_path.unlink()
         print(f"Removed {link_path}")
+        try:
+            sdir.rmdir()
+        except OSError:
+            pass
     run(["systemctl", "--user", "disable", "quadlets.target"], check=False)
     target_link = systemd_user_dir() / "quadlets.target"
     if target_link.is_symlink():

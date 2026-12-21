@@ -3,32 +3,37 @@ set -euo pipefail
 
 # Setup script for Podman Quadlets repositories.
 # Reprovisions rootless quadlets by restoring secrets, syncing Podman secrets,
-# linking ~/.config/containers/systemd, and installing the quadlets CLI + completion.
+# linking ~/.config/containers/systemd/quadlets, and installing the quadlets CLI + completion.
 
 MANAGER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 REPO_DIR="$(dirname "$MANAGER_DIR")"
 
-TARGET_LINK="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
+SYSTEMD_QUADLET_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
+TARGET_LINK="$SYSTEMD_QUADLET_DIR/quadlets"
 BIN_INSTALL_DIR="${QUADLETS_BIN_DIR:-$HOME/.local/bin}"
+AGE_VERSION="${QUADLETS_AGE_VERSION:-1.4.0}"
 SOPS_VERSION="${QUADLETS_SOPS_VERSION:-3.13.3}"
 RESTIC_VERSION="${QUADLETS_RESTIC_VERSION:-0.20.0}"
 
 usage() {
     cat <<'EOF'
-Usage: ./manager/setup.sh <action>
+Usage: ./manager/setup.sh <action> [options]
 
 Actions (one required):
   --install                Provision/reprovision: secrets, templates, symlink, reload
   --start                  Same as --install, then start all containers (quadlets.target)
-  --install-tools          Download and install sops and restic, then exit
-  --install-sops           Download and install the sops binary only, then exit
-  --install-restic         Download and install the restic binary only, then exit
+  --install-tools          Install age, sops, and restic if missing/outdated, then exit
+  --install-age            Install age and age-keygen if missing/outdated, then exit
+  --install-sops           Install sops if missing/outdated, then exit
+  --install-restic         Install restic if missing/outdated, then exit
   --install-completion     Install/update bash completion for the quadlets CLI, then exit
 
-Other:
+Options:
+  --force, -f              Re-download tool binaries even if already at pinned version
   --help                   Show this help
 
 Environment:
+  QUADLETS_AGE_VERSION     age version to install (default: 1.4.0)
   QUADLETS_SOPS_VERSION    sops version to install (default: 3.13.3)
   QUADLETS_RESTIC_VERSION  restic version to install (default: 0.20.0)
   QUADLETS_BIN_DIR         install location (default: ~/.local/bin)
@@ -75,8 +80,38 @@ fetch_url() {
     fi
 }
 
+binary_matches_version() {
+    local bin_path="$1" expected="$2"
+    [[ -x "$bin_path" ]] || return 1
+    local out=""
+    out="$("$bin_path" version 2>/dev/null || "$bin_path" --version 2>&1 | head -n1 || true)"
+    grep -qE "(^|[^0-9.])v?${expected//./\\.}([^0-9.]|$)" <<< "$out"
+}
+
 install_release_binary() {
-    local name="$1" base="$2" asset="$3" checksums_url="$4" archive_member="${5:-}"
+    local name="$1" version="$2" base="$3" asset="$4" checksums_url="$5"
+    shift 5
+    local members=("$@")
+
+    if [[ "${FORCE_INSTALL:-0}" != "1" ]]; then
+        local check_bins=("$name")
+        if [[ ${#members[@]} -gt 0 ]]; then
+            check_bins=()
+            local m
+            for m in "${members[@]}"; do
+                check_bins+=("$(basename "$m")")
+            done
+        fi
+        local all_present=1 b
+        for b in "${check_bins[@]}"; do
+            [[ -x "${BIN_INSTALL_DIR}/${b}" ]] || { all_present=0; break; }
+        done
+        if [[ "$all_present" == "1" ]] && binary_matches_version "${BIN_INSTALL_DIR}/${name}" "$version"; then
+            echo "==> ${name} already at v${version} (${BIN_INSTALL_DIR}/${name}); skipping."
+            return 0
+        fi
+    fi
+
     local tmp
     tmp="$(mktemp -d)"
     trap "rm -rf '${tmp}'" RETURN
@@ -87,7 +122,37 @@ install_release_binary() {
         return 1
     fi
 
-    if fetch_url "${checksums_url}" > "${tmp}/checksums.txt" 2>/dev/null; then
+    if [[ "$checksums_url" == https://api.github.com/* ]]; then
+        if command -v python3 >/dev/null 2>&1; then
+            local expected_sha=""
+            expected_sha="$(
+                fetch_url "$checksums_url" 2>/dev/null \
+                | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    for a in data.get("assets", []):
+        if a.get("name") == sys.argv[1]:
+            d = a.get("digest", "")
+            if d.startswith("sha256:"):
+                print(d.split(":", 1)[1])
+            break
+except Exception:
+    pass
+' "$asset" || true
+            )"
+            if [[ -n "$expected_sha" ]]; then
+                if ( cd "$tmp" && printf "%s  %s\n" "$expected_sha" "$asset" | sha256sum -c --status - ); then
+                    echo "    Checksum verified."
+                else
+                    echo "ERROR: checksum verification failed for ${asset}" >&2
+                    return 1
+                fi
+            else
+                echo "    WARN: GitHub asset digest unavailable; skipping verification." >&2
+            fi
+        fi
+    elif fetch_url "${checksums_url}" > "${tmp}/checksums.txt" 2>/dev/null; then
         if ( cd "$tmp" && grep " ${asset}\$" checksums.txt | sha256sum -c --status - ) 2>/dev/null; then
             echo "    Checksum verified."
         else
@@ -99,11 +164,18 @@ install_release_binary() {
     fi
 
     mkdir -p "$BIN_INSTALL_DIR"
+    local installed=("$name")
     case "$asset" in
         *.tar.gz)
-            tar -xzf "${tmp}/${asset}" -C "$tmp" "$archive_member"
-            chmod +x "${tmp}/${archive_member}"
-            mv "${tmp}/${archive_member}" "${BIN_INSTALL_DIR}/${name}"
+            tar -xzf "${tmp}/${asset}" -C "$tmp" "${members[@]}"
+            installed=()
+            local member bin_name
+            for member in "${members[@]}"; do
+                bin_name="$(basename "$member")"
+                chmod +x "${tmp}/${member}"
+                mv "${tmp}/${member}" "${BIN_INSTALL_DIR}/${bin_name}"
+                installed+=("$bin_name")
+            done
             ;;
         *.bz2)
             if command -v bzip2 >/dev/null 2>&1; then
@@ -127,7 +199,10 @@ with bz2.open(sys.argv[1], "rb") as src, open(sys.argv[2], "wb") as dst:
             ;;
     esac
 
-    echo "==> Installed: ${BIN_INSTALL_DIR}/${name} ($("${BIN_INSTALL_DIR}/${name}" version 2>/dev/null || "${BIN_INSTALL_DIR}/${name}" --version 2>&1 | head -n1))"
+    local bin
+    for bin in "${installed[@]}"; do
+        echo "==> Installed: ${BIN_INSTALL_DIR}/${bin} ($("${BIN_INSTALL_DIR}/${bin}" version 2>/dev/null || "${BIN_INSTALL_DIR}/${bin}" --version 2>&1 | head -n1))"
+    done
     case ":$PATH:" in
         *":$BIN_INSTALL_DIR:"*) ;;
         *) echo "WARN: ${BIN_INSTALL_DIR} is not in PATH, add it to use '${name}' directly." ;;
@@ -136,12 +211,26 @@ with bz2.open(sys.argv[1], "rb") as src, open(sys.argv[2], "wb") as dst:
     trap - RETURN
 }
 
+install_age() {
+    local arch
+    arch="$(detect_arch)" || return 1
+    local base="https://github.com/FiloSottile/age/releases/download/v${AGE_VERSION}"
+    install_release_binary \
+        "age" \
+        "$AGE_VERSION" \
+        "$base" \
+        "age-v${AGE_VERSION}-linux-${arch}.tar.gz" \
+        "https://api.github.com/repos/FiloSottile/age/releases/tags/v${AGE_VERSION}" \
+        "age/age" "age/age-keygen"
+}
+
 install_sops() {
     local arch
     arch="$(detect_arch)" || return 1
     local base="https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}"
     install_release_binary \
         "sops" \
+        "$SOPS_VERSION" \
         "$base" \
         "sops-v${SOPS_VERSION}.linux.${arch}" \
         "${base}/sops-v${SOPS_VERSION}.checksums.txt"
@@ -153,6 +242,7 @@ install_restic() {
     local base="https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}"
     install_release_binary \
         "restic" \
+        "$RESTIC_VERSION" \
         "$base" \
         "restic_${RESTIC_VERSION}_linux_${arch}.bz2" \
         "${base}/SHA256SUMS"
@@ -272,25 +362,33 @@ EOF
     echo "==> Created backups/repo/local.env (chmod 600)."
 }
 
+ACTION=""
 DO_START=0
-DO_PROVISION=0
+FORCE_INSTALL=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --install)               DO_PROVISION=1; shift ;;
-        --start)                 DO_PROVISION=1; DO_START=1; shift ;;
-        --install-tools)         install_sops && install_restic; exit $? ;;
-        --install-sops)          install_sops; exit $? ;;
-        --install-restic)        install_restic; exit $? ;;
-        --install-completion)    install_completion; exit $? ;;
+        --install)               ACTION="provision"; shift ;;
+        --start)                 ACTION="provision"; DO_START=1; shift ;;
+        --install-tools)         ACTION="install-tools"; shift ;;
+        --install-age)           ACTION="install-age"; shift ;;
+        --install-sops)          ACTION="install-sops"; shift ;;
+        --install-restic)        ACTION="install-restic"; shift ;;
+        --install-completion)    ACTION="install-completion"; shift ;;
+        --force|-f)              FORCE_INSTALL=1; shift ;;
         --help|-h)               usage; exit 0 ;;
         *) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
 
-if [[ "$DO_PROVISION" != "1" ]]; then
-    usage
-    exit 0
-fi
+case "$ACTION" in
+    install-tools)      install_age && install_sops && install_restic; exit $? ;;
+    install-age)        install_age; exit $? ;;
+    install-sops)       install_sops; exit $? ;;
+    install-restic)     install_restic; exit $? ;;
+    install-completion) install_completion; exit $? ;;
+    provision)          ;;
+    *)                  usage; exit 0 ;;
+esac
 
 echo "==> Configuring Podman Quadlets from: $REPO_DIR"
 
@@ -398,9 +496,15 @@ if [[ -f "$REPO_DIR/.env" ]]; then
     echo "Podman secrets synced successfully."
 fi
 
-# Link quadlets units directory to systemd quadlet search path
+# Link quadlets units directory into systemd quadlet search path
 UNITS_DIR="$REPO_DIR/units"
 echo "==> Setting up Quadlet symlink: $TARGET_LINK -> $UNITS_DIR"
+# LEGACY: Migrate old top-level symlink (~/.config/containers/systemd -> units).
+if [[ -L "$SYSTEMD_QUADLET_DIR" ]]; then
+    echo "Migrating legacy symlink $SYSTEMD_QUADLET_DIR into a directory..."
+    rm -f "$SYSTEMD_QUADLET_DIR"
+fi
+mkdir -p "$SYSTEMD_QUADLET_DIR"
 if [[ -e "$TARGET_LINK" && ! -L "$TARGET_LINK" ]]; then
     BACKUP="${TARGET_LINK}.bak.$(date +%s)"
     echo "Existing directory detected at $TARGET_LINK. Moving backup to $BACKUP"

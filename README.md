@@ -15,8 +15,8 @@ An opinionated management toolkit for rootless Podman Quadlets (`systemd --user`
 - Linux with `systemd --user`
 - Podman 5.0+ (for Quadlets drop-ins)
 - Python 3.12+
-- `git` and `age`
-- `sops` and `restic` (optional, installable via `./manager/setup.sh --install-tools`)
+- `git`
+- `age`, `sops`, and `restic` (optional, installable via `./manager/setup.sh --install-tools`)
 
 ### Tested Environment
 

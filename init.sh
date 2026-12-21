@@ -244,7 +244,15 @@ EOF
 }
 
 setup_sops_and_age() {
-    local sops_bin
+    local age_keygen_bin sops_bin
+    age_keygen_bin="$(command -v age-keygen 2>/dev/null || echo "$BIN_INSTALL_DIR/age-keygen")"
+    if [[ ! -x "$age_keygen_bin" ]]; then
+        if prompt_confirm "age is not installed. Install age and age-keygen now?" "y"; then
+            "$REPO_DIR/manager/setup.sh" --install-age || true
+            age_keygen_bin="$(command -v age-keygen 2>/dev/null || echo "$BIN_INSTALL_DIR/age-keygen")"
+        fi
+    fi
+
     sops_bin="$(command -v sops 2>/dev/null || echo "$BIN_INSTALL_DIR/sops")"
     if [[ ! -x "$sops_bin" ]]; then
         if prompt_confirm "sops is not installed. Install sops now?" "y"; then
@@ -258,10 +266,10 @@ setup_sops_and_age() {
         age_pub="$(grep -oE 'age1[a-z0-9]+' "$age_keys" | head -n1 || true)"
         [[ -n "$age_pub" ]] && echo "==> Found existing age public key: $age_pub"
     else
-        if command -v age-keygen >/dev/null 2>&1; then
+        if [[ -x "$age_keygen_bin" ]]; then
             if prompt_confirm "No age key found at $age_keys. Generate one now?" "y"; then
                 mkdir -p "$(dirname "$age_keys")"
-                age-keygen -o "$age_keys" >/dev/null 2>&1
+                "$age_keygen_bin" -o "$age_keys" >/dev/null 2>&1
                 chmod 600 "$age_keys"
                 age_pub="$(grep -oE 'age1[a-z0-9]+' "$age_keys" | head -n1 || true)"
                 echo "==> Generated age key at $age_keys (public key: $age_pub)"
