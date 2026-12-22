@@ -41,7 +41,7 @@ This scaffolds the repository layout, installs `manager/`, and walks through you
 git clone <your-quadlets-repo> ~/quadlets
 cd ~/quadlets
 # Restore ~/.config/sops/age/keys.txt (and clone your private secrets repo if using a symlink)
-./manager/bin/quadlets setup --tools --start
+./manager/bin/quadlets setup all --start
 quadlets doctor
 ```
 

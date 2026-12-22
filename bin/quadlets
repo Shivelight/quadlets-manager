@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import sys
+from pathlib import Path
 
 import _backup
 import _common
@@ -12,6 +15,139 @@ import _doctor
 import _secrets
 import _setup
 import _update
+
+QUADLET_INFO_RE = re.compile(r"^quadlet-generator\[\d+\]: Loading source ")
+DRYRUN_HEADER_RE = re.compile(r"^---(.+)---$")
+
+
+def resolve_container_name(service: str) -> str:
+    """Resolve ContainerName= from units/**/<service>.container, falling back to stem."""
+    stem = service.removesuffix(".service").removesuffix(".container")
+    if _common.UNITS_DIR.is_dir():
+        for path in _common.UNITS_DIR.rglob(f"{stem}.container"):
+            for raw_line in path.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines():
+                line = raw_line.strip()
+                if line.startswith("ContainerName="):
+                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+    return stem
+
+
+def managed_target_services() -> list[str]:
+    """Return sorted .service unit names belonging to quadlets.target."""
+    res = _common.run(
+        [
+            "systemctl",
+            "--user",
+            "show",
+            "-p",
+            "Wants,ConsistsOf",
+            "--value",
+            "quadlets.target",
+        ],
+        capture=True,
+        check=False,
+    )
+    units: set[str] = set()
+    if res.returncode == 0:
+        for token in (res.stdout or b"").decode("utf-8", errors="replace").split():
+            if token.endswith(".service"):
+                units.add(token)
+    if not units and _common.UNITS_DIR.is_dir():
+        for path in _common.UNITS_DIR.rglob("*.container"):
+            units.add(f"{path.stem}.service")
+    return sorted(units)
+
+
+def unmanaged_quadlet_services(managed: set[str]) -> list[str]:
+    """Discover .container units under ~/.config/containers/systemd/ outside quadlets/."""
+    sdir = _common.systemd_containers_dir()
+    if not sdir.is_dir() or sdir.is_symlink():
+        return []
+    managed_link = _common.systemd_link()
+    managed_units_resolved = (
+        _common.UNITS_DIR.resolve() if _common.UNITS_DIR.exists() else None
+    )
+    unmanaged: set[str] = set()
+    for root_str, dirs, files in os.walk(sdir, followlinks=True):
+        root = Path(root_str)
+        # Skip the managed quadlets/ symlink or anything resolving to repo units/
+        kept_dirs: list[str] = []
+        for d in dirs:
+            candidate = root / d
+            if candidate == managed_link:
+                continue
+            if (
+                managed_units_resolved is not None
+                and candidate.resolve() == managed_units_resolved
+            ):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for fname in files:
+            if fname.endswith(".container"):
+                svc = f"{fname.removesuffix('.container')}.service"
+                if svc not in managed:
+                    unmanaged.add(svc)
+    return sorted(unmanaged)
+
+
+def print_service_states(services: list[str]) -> int:
+    """Print color-coded systemd states for the given services; return active count."""
+    res = _common.run(
+        [
+            "systemctl",
+            "--user",
+            "show",
+            "--no-pager",
+            "-p",
+            "Id,ActiveState,SubState",
+            *services,
+        ],
+        capture=True,
+        check=False,
+    )
+    blocks = (res.stdout or b"").decode("utf-8", errors="replace").strip().split("\n\n")
+    active_count = 0
+    for block in blocks:
+        props: dict[str, str] = {}
+        for line in block.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k.strip()] = v.strip()
+        unit_id = props.get("Id", "")
+        active = props.get("ActiveState", "unknown")
+        sub = props.get("SubState", "")
+        if not unit_id:
+            continue
+        state_str = f"{active} ({sub})" if sub else active
+        if active == "active":
+            active_count += 1
+            color = _common.GREEN
+        elif active in {"activating", "reloading"}:
+            color = _common.YELLOW
+        else:
+            color = _common.RED
+        print(f"  {color}{state_str:<20}{_common.RESET} {unit_id}")
+    return active_count
+
+
+def parse_dryrun_sections(stdout_text: str) -> dict[str, str]:
+    """Split `quadlet -dryrun` stdout into {unit_name: block_text}."""
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in stdout_text.splitlines(keepends=True):
+        m = DRYRUN_HEADER_RE.match(line.strip())
+        if m:
+            current = m.group(1)
+            sections[current] = [line]
+        elif current is not None:
+            sections[current].append(line)
+    return {k: "".join(v) for k, v in sections.items()}
+
 
 # ---------------------------------------------------------------------------
 # Quadlet & service commands
@@ -24,33 +160,133 @@ def cmd_reload(_args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_dryrun(_args: argparse.Namespace) -> int:
-    _common.run([_common.find_quadlet_bin(), "-dryrun", "-user"])
-    return 0
+def cmd_dryrun(args: argparse.Namespace) -> int:
+    quadlet_bin = _common.find_quadlet_bin()
+    if not args.service and not args.errors:
+        _common.run([quadlet_bin, "-dryrun", "-user"])
+        return 0
+
+    res = _common.run([quadlet_bin, "-dryrun", "-user"], capture=True, check=False)
+    stderr_text = (res.stderr or b"").decode("utf-8", errors="replace")
+    stdout_text = (res.stdout or b"").decode("utf-8", errors="replace")
+    err_lines = [
+        line
+        for line in stderr_text.splitlines()
+        if line.strip() and not QUADLET_INFO_RE.match(line.strip())
+    ]
+
+    if args.errors:
+        if err_lines:
+            for line in err_lines:
+                print(line, file=sys.stderr)
+            return 1
+        if res.returncode != 0:
+            print(f"quadlet -dryrun failed (exit {res.returncode}).", file=sys.stderr)
+            return res.returncode
+        print("All quadlets valid.")
+        return 0
+
+    for line in err_lines:
+        print(line, file=sys.stderr)
+
+    sections = parse_dryrun_sections(stdout_text)
+    target = args.service.strip()
+    exact_candidates = [target, _common.normalize_service(target)]
+    matched = [name for name in exact_candidates if name in sections]
+    if not matched:
+        matched = [name for name in sorted(sections) if target in name]
+    if not matched:
+        raise _common.CLIError(
+            f"No generated unit matching '{target}' found in quadlet dryrun output."
+        )
+    for name in matched:
+        print(sections[name], end="")
+    return 0 if res.returncode == 0 else res.returncode
 
 
-def cmd_status(_args: argparse.Namespace) -> int:
-    print("==> Systemd User Services:")
+def cmd_status(args: argparse.Namespace) -> int:
+    services = managed_target_services()
+    unmanaged = unmanaged_quadlet_services(set(services))
+
+    print("==> Managed Quadlet Services (quadlets.target):")
+    if not services:
+        print("  (no managed services found)")
+    else:
+        active_count = print_service_states(services)
+        extra = (
+            f" (+{len(unmanaged)} unmanaged; pass --all to show)"
+            if unmanaged and not args.all
+            else ""
+        )
+        print(f"  Total: {active_count}/{len(services)} active{extra}")
+
+    if args.all and unmanaged:
+        print("\n==> Unmanaged Quadlet Services:")
+        unmanaged_active = print_service_states(unmanaged)
+        print(f"  Total: {unmanaged_active}/{len(unmanaged)} active")
+
+    print("\n==> Timers:")
     _common.run(
         [
             "systemctl",
             "--user",
-            "list-units",
-            "*.service",
-            "--state=running,active,activating,failed",
+            "list-timers",
+            "quadlets-backup.timer",
+            "quadlets-backup-verify.timer",
+            "podman-auto-update.timer",
+            "--all",
             "--no-pager",
         ],
         check=False,
     )
+
     print("\n==> Podman Containers:")
-    _common.run(
-        [
-            "podman",
-            "ps",
-            "--format",
-            "table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.Ports}}",
-        ]
-    )
+    if args.all:
+        _common.run(
+            [
+                "podman",
+                "ps",
+                "--format",
+                "table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.Ports}}",
+            ]
+        )
+    else:
+        managed_names: set[str] = set()
+        for svc in services:
+            stem = svc.removesuffix(".service")
+            managed_names.add(resolve_container_name(svc))
+            managed_names.add(f"systemd-{stem}")
+        res = _common.run(
+            [
+                "podman",
+                "ps",
+                "--format",
+                "{{.Names}}\t{{.Status}}\t{{.Image}}\t{{.Ports}}",
+            ],
+            capture=True,
+        )
+        rows: list[tuple[str, str, str, str]] = []
+        hidden = 0
+        for line in (res.stdout or b"").decode("utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            while len(parts) < 4:
+                parts.append("")
+            name, status, image, ports = parts[0], parts[1], parts[2], parts[3]
+            if name in managed_names:
+                rows.append((name, status, image, ports))
+            else:
+                hidden += 1
+        header = ("NAMES", "STATUS", "IMAGE", "PORTS")
+        all_rows = [header, *rows]
+        w0 = max(len(r[0]) for r in all_rows)
+        w1 = max(len(r[1]) for r in all_rows)
+        w2 = max(len(r[2]) for r in all_rows)
+        for r in all_rows:
+            print(f"{r[0]:<{w0}}  {r[1]:<{w1}}  {r[2]:<{w2}}  {r[3]}".rstrip())
+        if hidden:
+            print(f"({hidden} unmanaged container(s) hidden; pass --all to show)")
     return 0
 
 
@@ -82,6 +318,35 @@ def cmd_logs(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_shell(args: argparse.Namespace) -> int:
+    container = resolve_container_name(args.service)
+    cmd = ["podman", "exec", "-it", container]
+    if args.shell_cmd:
+        cmd.append(args.shell_cmd)
+    else:
+        cmd.extend(
+            ["sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"]
+        )
+    res = _common.run(cmd, check=False)
+    return res.returncode
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    if not args.exec_cmd:
+        raise _common.CLIError(
+            "Missing command to execute (e.g. quadlets exec postgres psql -U postgres)."
+        )
+    container = resolve_container_name(args.service)
+    exec_args = list(args.exec_cmd)
+    if exec_args and exec_args[0] == "--":
+        exec_args = exec_args[1:]
+    if not exec_args:
+        raise _common.CLIError("Missing command to execute.")
+    flags = ["-it"] if sys.stdin.isatty() else ["-i"]
+    res = _common.run(["podman", "exec", *flags, container, *exec_args], check=False)
+    return res.returncode
+
+
 # ---------------------------------------------------------------------------
 # CLI parser & entrypoint
 # ---------------------------------------------------------------------------
@@ -107,29 +372,39 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_setup = sub.add_parser(
         "setup",
-        help="Provision host (symlinks, lingering, secrets, CLI, completion, timers) or run wiring subcommands.",
+        help="Host provisioning steps (all, tools, link, completion, teardown).",
     )
-    p_setup.add_argument(
+    setup_sub = p_setup.add_subparsers(
+        title="commands",
+        dest="setup_command",
+        metavar="<command>",
+        required=True,
+    )
+    p_all = setup_sub.add_parser(
+        "all",
+        help="Run full host provisioning (tools, lingering, secrets, symlinks, completion, timers).",
+    )
+    p_all.add_argument(
         "--start",
         action="store_true",
         help="Start quadlets.target after provisioning.",
     )
-    p_setup.add_argument(
-        "--tools",
+    p_all.add_argument(
+        "--no-tools",
         action="store_true",
-        help="Install/update pinned age, sops, and restic binaries before provisioning.",
+        help="Skip installing/updating pinned age, sops, and restic binaries.",
     )
-    p_setup.add_argument(
+    p_all.add_argument(
         "--force",
         "-f",
         action="store_true",
-        help="Force re-downloading tool binaries when combined with --tools.",
+        help="Force re-downloading pinned tool binaries.",
     )
-    setup_sub = p_setup.add_subparsers(
-        title="subcommands",
-        dest="setup_command",
-        metavar="<subcommand>",
-        required=False,
+    p_all.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip confirmation prompt (required when non-interactive).",
     )
     p_tools = setup_sub.add_parser(
         "tools",
@@ -152,12 +427,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Link units/, quadlets.target, and manager/bin/* symlinks, and reload systemd.",
     )
     setup_sub.add_parser(
-        "unlink",
-        help="Remove Quadlet and quadlets.target symlinks (preserves unmanaged Quadlets).",
-    )
-    setup_sub.add_parser(
         "completion",
         help="Install or refresh bash completion for the quadlets CLI.",
+    )
+    p_teardown = setup_sub.add_parser(
+        "teardown",
+        help="Stop quadlets.target and remove host wiring (symlinks, backup timers, CLI links, completion).",
+    )
+    p_teardown.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip confirmation prompt (required when non-interactive).",
     )
 
     sub.add_parser(
@@ -165,11 +446,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Check host prerequisites, pinned tools, symlinks, repo layout, secrets, and backup timers.",
     )
     sub.add_parser("reload", help="Trigger systemd generator to recompile quadlets.")
-    sub.add_parser(
+    p_dry = sub.add_parser(
         "dryrun", help="Test quadlet syntax and inspect generated systemd units."
     )
-    sub.add_parser(
-        "status", help="Show systemd container units and running Podman containers."
+    p_dry.add_argument(
+        "service",
+        nargs="?",
+        help="Optional service/unit name to filter generated output.",
+    )
+    p_dry.add_argument(
+        "--errors",
+        action="store_true",
+        help="Only show warnings/errors instead of full generated units.",
+    )
+    p_status = sub.add_parser(
+        "status", help="Show managed quadlet services, timers, and Podman containers."
+    )
+    p_status.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        help="Also show unmanaged Quadlet services and containers.",
     )
     sub.add_parser("ps", help="List running Podman containers.")
     sub.add_parser(
@@ -198,6 +495,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_logs.add_argument(
         "--no-follow", action="store_true", help="Print logs without following."
+    )
+
+    p_shell = sub.add_parser(
+        "shell", help="Open an interactive shell inside a container (bash or sh)."
+    )
+    p_shell.add_argument("service", help="Service or container name.")
+    p_shell.add_argument(
+        "shell_cmd",
+        nargs="?",
+        help="Optional shell binary (default: bash if available, else sh).",
+    )
+
+    p_exec = sub.add_parser(
+        "exec", help="Run a command inside a container via podman exec."
+    )
+    p_exec.add_argument("service", help="Service or container name.")
+    p_exec.add_argument(
+        "exec_cmd",
+        nargs=argparse.REMAINDER,
+        help="Command and arguments to run inside the container.",
     )
 
     p_sec = sub.add_parser(
@@ -234,6 +551,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     sec_sub.add_parser(
         "audit", help="Audit gitignored/untracked secrets and detect drift."
+    )
+
+    p_diff = sec_sub.add_parser(
+        "diff", help="Diff plaintext secret files against decrypted copies in secrets/."
+    )
+    p_diff.add_argument(
+        "file",
+        nargs="?",
+        help="Optional secret file to diff (default: all tracked secrets).",
+    )
+
+    p_edit = sec_sub.add_parser(
+        "edit",
+        help="Edit a secret file in $EDITOR, then sync (for .env) and re-encrypt.",
+    )
+    p_edit.add_argument(
+        "file",
+        nargs="?",
+        help="Path to secret file to edit (default: .env).",
     )
 
     p_bkp = sub.add_parser(
@@ -286,8 +622,8 @@ def main() -> int:
             parser._action_groups.reverse()
             parser.print_help()
             return 0
-        if raw_argv == ["secrets"]:
-            parser.parse_args(["secrets", "--help"])
+        if raw_argv in (["secrets"], ["setup"]):
+            parser.parse_args([raw_argv[0], "--help"])
             return 0
 
         args = parser.parse_args(raw_argv)
@@ -298,16 +634,18 @@ def main() -> int:
                 "decrypt": _secrets.cmd_secrets_decrypt,
                 "add": _secrets.cmd_secrets_add,
                 "audit": _secrets.cmd_secrets_audit,
+                "diff": _secrets.cmd_secrets_diff,
+                "edit": _secrets.cmd_secrets_edit,
             }
             return sec_handlers[args.secrets_command](args)
 
         if args.command == "setup":
             setup_handlers = {
-                None: _setup.cmd_setup,
+                "all": _setup.cmd_setup_all,
                 "tools": _setup.cmd_setup_tools,
                 "link": _setup.cmd_setup_link,
-                "unlink": _setup.cmd_setup_unlink,
                 "completion": _setup.cmd_setup_completion,
+                "teardown": _setup.cmd_setup_teardown,
             }
             return setup_handlers[args.setup_command](args)
 
@@ -323,6 +661,8 @@ def main() -> int:
             "restart": cmd_unit_action,
             "update": cmd_update,
             "logs": cmd_logs,
+            "shell": cmd_shell,
+            "exec": cmd_exec,
             "self-update": _update.cmd_self_update,
         }
         rc = handlers[args.command](args)

@@ -161,6 +161,75 @@ class TestSecretsSymlinkAndAudit(unittest.TestCase):
             self.assertIn("[TRACKED SECRET]", out)
             self.assertIn("git rm --cached .env", out)
 
+    def test_secrets_diff_shows_unified_diff_and_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            sec = repo / "secrets"
+            sec.mkdir(parents=True)
+            (repo / ".env").write_text("FOO=new\n", encoding="utf-8")
+            (sec / ".env").write_text("encrypted-blob\n", encoding="utf-8")
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "SECRETS_DIR", sec),
+                mock.patch.object(_common, "SOPS_CONFIG", sec / ".sops.yaml"),
+                mock.patch.object(_common, "find_sops", return_value="sops"),
+                mock.patch.object(
+                    _secrets, "sops_decrypt_bytes", return_value=b"FOO=old\n"
+                ),
+                redirect_stdout(buf),
+            ):
+                rc = _secrets.cmd_secrets_diff(argparse.Namespace(file=None))
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("-FOO=old", out)
+            self.assertIn("+FOO=new", out)
+
+            buf2 = io.StringIO()
+            with (
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "SECRETS_DIR", sec),
+                mock.patch.object(_common, "SOPS_CONFIG", sec / ".sops.yaml"),
+                mock.patch.object(_common, "find_sops", return_value="sops"),
+                mock.patch.object(
+                    _secrets, "sops_decrypt_bytes", return_value=b"FOO=new\n"
+                ),
+                redirect_stdout(buf2),
+            ):
+                rc2 = _secrets.cmd_secrets_diff(argparse.Namespace(file=None))
+            self.assertEqual(rc2, 0)
+            self.assertIn("All secrets match.", buf2.getvalue())
+
+    def test_secrets_edit_syncs_and_encrypts_only_on_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            sec = repo / "secrets"
+            sec.mkdir()
+            (sec / ".sops.yaml").write_text("creation_rules: []\n", encoding="utf-8")
+            env_file = repo / ".env"
+            env_file.write_text("FOO=1\n", encoding="utf-8")
+
+            def fake_editor_modify(
+                cmd: list[str], **_kw: object
+            ) -> subprocess.CompletedProcess[bytes]:
+                Path(cmd[-1]).write_text("FOO=2\n", encoding="utf-8")
+                return subprocess.CompletedProcess(args=cmd, returncode=0)
+
+            with (
+                mock.patch.dict(os.environ, {"EDITOR": "fake-ed"}),
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "SOPS_CONFIG", sec / ".sops.yaml"),
+                mock.patch.object(_common, "run", side_effect=fake_editor_modify),
+                mock.patch.object(_secrets, "sync_env_to_podman") as m_sync,
+                mock.patch.object(_secrets, "cmd_secrets_add", return_value=0) as m_add,
+            ):
+                rc = _secrets.cmd_secrets_edit(argparse.Namespace(file=None))
+            self.assertEqual(rc, 0)
+            m_sync.assert_called_once_with(list_secrets=False)
+            m_add.assert_called_once()
+
 
 class TestVersioningAndSelfUpdate(unittest.TestCase):
     def test_semver_parsing(self) -> None:
@@ -446,12 +515,28 @@ class TestSetupToolsAndLinks(unittest.TestCase):
                 self.assertTrue((legacy_sdir / "quadlets").is_symlink())
                 self.assertEqual((legacy_sdir / "quadlets").resolve(), units.resolve())
 
-                # Add an unmanaged quadlet sibling and verify unlink keeps it intact
+                # Add an unmanaged quadlet sibling, completion, and a foreign binary,
+                # then verify teardown removes only managed wiring.
                 unmanaged = legacy_sdir / "workspaces"
                 unmanaged.mkdir()
-                _setup.cmd_setup_unlink(argparse.Namespace())
+                comp_dir = root / "share" / "bash-completion" / "completions"
+                comp_dir.mkdir(parents=True)
+                comp_file = comp_dir / "quadlets"
+                comp_file.write_text("# comp\n", encoding="utf-8")
+                foreign_bin = bin_dir / "other-tool"
+                foreign_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+                with (
+                    mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "share")}),
+                    mock.patch.object(_setup._backup, "main", return_value=0) as m_bkp,
+                ):
+                    _setup.cmd_setup_teardown(argparse.Namespace(yes=True))
+                m_bkp.assert_called_once_with(["schedule", "--disable"])
                 self.assertFalse((legacy_sdir / "quadlets").exists())
+                self.assertFalse((bin_dir / "quadlets").exists())
+                self.assertFalse(comp_file.exists())
                 self.assertTrue(unmanaged.is_dir())
+                self.assertTrue(foreign_bin.is_file())
 
     def test_install_completion_writes_expected_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -469,41 +554,293 @@ class TestSetupToolsAndLinks(unittest.TestCase):
                 "init",
                 "setup",
                 "doctor",
+                "all",
                 "tools",
                 "link",
-                "unlink",
                 "completion",
+                "teardown",
             ):
                 self.assertIn(kw, text)
+
+    def test_cmd_setup_confirmation_and_default_tools(self) -> None:
+        base_args = argparse.Namespace(
+            start=False, no_tools=False, force=False, yes=False
+        )
+        with (
+            mock.patch.object(_setup.shutil, "which", return_value="/usr/bin/x"),
+            mock.patch.object(_setup, "print_setup_plan"),
+            mock.patch.object(_setup.sys.stdin, "isatty", return_value=False),
+            self.assertRaises(_common.CLIError) as ctx,
+        ):
+            _setup.cmd_setup_all(base_args)
+        self.assertIn("--yes", str(ctx.exception))
+
+        # Declining interactive prompt aborts cleanly without mutating
+        buf = io.StringIO()
+        with (
+            mock.patch.object(_setup.shutil, "which", return_value="/usr/bin/x"),
+            mock.patch.object(_setup, "print_setup_plan"),
+            mock.patch.object(_setup.sys.stdin, "isatty", return_value=True),
+            mock.patch.object(_common, "prompt_confirm", return_value=False),
+            mock.patch.object(_setup, "install_tools") as m_tools,
+            mock.patch.object(_setup, "link_quadlets") as m_link,
+            redirect_stdout(buf),
+        ):
+            rc = _setup.cmd_setup_all(base_args)
+        self.assertEqual(rc, 0)
+        self.assertIn("Aborted.", buf.getvalue())
+        m_tools.assert_not_called()
+        m_link.assert_not_called()
+
+        # --yes installs tools by default; --no-tools skips them
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for no_tools, expect_called in ((False, True), (True, False)):
+                yes_args = argparse.Namespace(
+                    start=False, no_tools=no_tools, force=False, yes=True
+                )
+                with (
+                    mock.patch.object(_common, "REPO_DIR", repo),
+                    mock.patch.object(_common, "SECRETS_DIR", repo / "secrets"),
+                    mock.patch.object(_common, "ENV_FILE", repo / ".env"),
+                    mock.patch.object(
+                        _common, "BACKUPS_REPO_DIR", repo / "backups" / "repo"
+                    ),
+                    mock.patch.object(
+                        _setup.shutil, "which", return_value="/usr/bin/x"
+                    ),
+                    mock.patch.object(_setup, "print_setup_plan"),
+                    mock.patch.object(_setup, "install_tools") as m_tools,
+                    mock.patch.object(_setup, "check_and_enable_linger"),
+                    mock.patch.object(_setup, "link_quadlets"),
+                    mock.patch.object(_setup, "install_completion"),
+                    mock.patch.object(_setup.sys.stdin, "isatty", return_value=False),
+                    mock.patch.object(
+                        _common,
+                        "run",
+                        return_value=subprocess.CompletedProcess([], 0, b"", b""),
+                    ),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    rc = _setup.cmd_setup_all(yes_args)
+                self.assertEqual(rc, 0)
+                if expect_called:
+                    m_tools.assert_called_once_with(_setup.ALL_TOOLS, force=False)
+                else:
+                    m_tools.assert_not_called()
 
 
 class TestCliParser(unittest.TestCase):
     def test_setup_and_new_top_level_commands(self) -> None:
         parser = quadlets_cli.build_parser()
 
-        a = parser.parse_args(["setup"])
+        a = parser.parse_args(["setup", "all"])
         self.assertEqual(a.command, "setup")
-        self.assertIsNone(a.setup_command)
+        self.assertEqual(a.setup_command, "all")
         self.assertFalse(a.start)
-        self.assertFalse(a.tools)
+        self.assertFalse(a.no_tools)
+        self.assertFalse(a.yes)
 
-        a = parser.parse_args(["setup", "--start", "--tools", "--force"])
+        a = parser.parse_args(
+            ["setup", "all", "--start", "--no-tools", "--force", "-y"]
+        )
         self.assertTrue(a.start)
-        self.assertTrue(a.tools)
+        self.assertTrue(a.no_tools)
         self.assertTrue(a.force)
+        self.assertTrue(a.yes)
 
         a = parser.parse_args(["setup", "tools", "age", "sops", "--force"])
         self.assertEqual(a.setup_command, "tools")
         self.assertEqual(a.tools, ["age", "sops"])
         self.assertTrue(a.force)
 
-        for subcmd in ("link", "unlink", "completion"):
+        for subcmd in ("link", "completion", "teardown"):
             a = parser.parse_args(["setup", subcmd])
             self.assertEqual(a.setup_command, subcmd)
+
+        a = parser.parse_args(["setup", "teardown", "-y"])
+        self.assertEqual(a.setup_command, "teardown")
+        self.assertTrue(a.yes)
 
         for cmd in ("init", "doctor"):
             a = parser.parse_args([cmd])
             self.assertEqual(a.command, cmd)
+
+        a = parser.parse_args(["dryrun", "forgejo"])
+        self.assertEqual(a.service, "forgejo")
+        self.assertFalse(a.errors)
+
+        a = parser.parse_args(["dryrun", "--errors"])
+        self.assertTrue(a.errors)
+
+        a = parser.parse_args(["shell", "postgres", "sh"])
+        self.assertEqual(a.service, "postgres")
+        self.assertEqual(a.shell_cmd, "sh")
+
+        a = parser.parse_args(["exec", "postgres", "psql", "-U", "postgres"])
+        self.assertEqual(a.service, "postgres")
+        self.assertEqual(a.exec_cmd, ["psql", "-U", "postgres"])
+
+        a = parser.parse_args(["secrets", "diff", ".env"])
+        self.assertEqual(a.secrets_command, "diff")
+        self.assertEqual(a.file, ".env")
+
+        a = parser.parse_args(["secrets", "edit"])
+        self.assertEqual(a.secrets_command, "edit")
+        self.assertIsNone(a.file)
+
+        a = parser.parse_args(["status"])
+        self.assertFalse(a.all)
+        a = parser.parse_args(["status", "-a"])
+        self.assertTrue(a.all)
+        a = parser.parse_args(["status", "--all"])
+        self.assertTrue(a.all)
+
+    def test_dryrun_filter_and_errors_and_container_resolution(self) -> None:
+        sample_stdout = (
+            b"---caddy.service---\n[Unit]\nDescription=Caddy\n"
+            b"---forgejo.service---\n[Unit]\nDescription=Forgejo\n"
+        )
+        sample_stderr = (
+            b"quadlet-generator[1]: Loading source unit file /units/caddy.container\n"
+        )
+        ok_proc = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=sample_stdout, stderr=sample_stderr
+        )
+        buf = io.StringIO()
+        with (
+            mock.patch.object(_common, "find_quadlet_bin", return_value="quadlet"),
+            mock.patch.object(_common, "run", return_value=ok_proc),
+            redirect_stdout(buf),
+        ):
+            rc = quadlets_cli.cmd_dryrun(
+                argparse.Namespace(service="forgejo", errors=False)
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("Description=Forgejo", buf.getvalue())
+        self.assertNotIn("Description=Caddy", buf.getvalue())
+
+        buf_err = io.StringIO()
+        with (
+            mock.patch.object(_common, "find_quadlet_bin", return_value="quadlet"),
+            mock.patch.object(_common, "run", return_value=ok_proc),
+            redirect_stdout(buf_err),
+        ):
+            rc_err = quadlets_cli.cmd_dryrun(
+                argparse.Namespace(service=None, errors=True)
+            )
+        self.assertEqual(rc_err, 0)
+        self.assertIn("All quadlets valid.", buf_err.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            units = Path(tmp) / "units"
+            (units / "apps" / "demo").mkdir(parents=True)
+            (units / "apps" / "demo" / "demo.container").write_text(
+                "[Container]\nContainerName=custom-demo\n", encoding="utf-8"
+            )
+            with mock.patch.object(_common, "UNITS_DIR", units):
+                self.assertEqual(
+                    quadlets_cli.resolve_container_name("demo.service"), "custom-demo"
+                )
+                self.assertEqual(
+                    quadlets_cli.resolve_container_name("unknown"), "unknown"
+                )
+
+    def test_status_unmanaged_discovery_and_all_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xdg_cfg = root / "cfg"
+            sdir = xdg_cfg / "containers" / "systemd"
+            sdir.mkdir(parents=True)
+            units = root / "repo" / "units"
+            (units / "core").mkdir(parents=True)
+            (units / "core" / "caddy.container").write_text(
+                "[Container]\nContainerName=caddy\n", encoding="utf-8"
+            )
+            (sdir / "quadlets").symlink_to(units)
+
+            ws_units = root / "workspaces" / "demo"
+            ws_units.mkdir(parents=True)
+            (ws_units / "ws-app.container").write_text(
+                "[Container]\nContainerName=ws-app\n", encoding="utf-8"
+            )
+            (sdir / "workspaces").mkdir()
+            (sdir / "workspaces" / "demo").symlink_to(ws_units)
+
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_cfg)}),
+                mock.patch.object(_common, "UNITS_DIR", units),
+            ):
+                unmanaged = quadlets_cli.unmanaged_quadlet_services({"caddy.service"})
+            self.assertEqual(unmanaged, ["ws-app.service"])
+
+            def fake_run(
+                cmd: list[str], **_kw: object
+            ) -> subprocess.CompletedProcess[bytes]:
+                if (
+                    cmd[:3] == ["systemctl", "--user", "show"]
+                    and "caddy.service" in cmd
+                ):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        b"Id=caddy.service\nActiveState=active\nSubState=running\n",
+                        b"",
+                    )
+                if (
+                    cmd[:3] == ["systemctl", "--user", "show"]
+                    and "ws-app.service" in cmd
+                ):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        b"Id=ws-app.service\nActiveState=active\nSubState=running\n",
+                        b"",
+                    )
+                if cmd[:2] == ["podman", "ps"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        b"caddy\tUp 1h\tcaddy:2\t80/tcp\nws-app\tUp 1h\tapp:1\t\n",
+                        b"",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            buf_default = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_cfg)}),
+                mock.patch.object(_common, "UNITS_DIR", units),
+                mock.patch.object(
+                    quadlets_cli,
+                    "managed_target_services",
+                    return_value=["caddy.service"],
+                ),
+                mock.patch.object(_common, "run", side_effect=fake_run),
+                redirect_stdout(buf_default),
+            ):
+                quadlets_cli.cmd_status(argparse.Namespace(all=False))
+            out_default = buf_default.getvalue()
+            self.assertIn("+1 unmanaged; pass --all to show", out_default)
+            self.assertNotIn("Unmanaged Quadlet Services", out_default)
+            self.assertIn("1 unmanaged container(s) hidden", out_default)
+            self.assertNotIn("ws-app", out_default)
+
+            buf_all = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_cfg)}),
+                mock.patch.object(_common, "UNITS_DIR", units),
+                mock.patch.object(
+                    quadlets_cli,
+                    "managed_target_services",
+                    return_value=["caddy.service"],
+                ),
+                mock.patch.object(_common, "run", side_effect=fake_run),
+                redirect_stdout(buf_all),
+            ):
+                quadlets_cli.cmd_status(argparse.Namespace(all=True))
+            out_all = buf_all.getvalue()
+            self.assertIn("Unmanaged Quadlet Services", out_all)
+            self.assertIn("ws-app.service", out_all)
 
 
 if __name__ == "__main__":

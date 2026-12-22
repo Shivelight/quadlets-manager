@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import difflib
+import hashlib
 import os
 import re
+import shlex
 import shutil
+import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,6 +19,15 @@ import _common
 
 EXPOSED_SECRET_RE = re.compile(r"secret|token|key|pass|cert|\.pem|\.env", re.IGNORECASE)
 EXPOSED_EXCLUDE_RE = re.compile(r"^secrets/|\.example$")
+
+
+@dataclasses.dataclass(frozen=True)
+class AuditFinding:
+    """Single secret file or git hygiene finding from `audit_secrets()`."""
+
+    kind: str
+    path: str
+    detail: str = ""
 
 
 def tracked_secret_files() -> list[Path]:
@@ -170,7 +184,7 @@ def append_to_gitignore_secrets(rel: Path) -> None:
 def sync_env_to_podman(*, list_secrets: bool = True) -> None:
     if not _common.ENV_FILE.is_file():
         raise _common.CLIError(
-            ".env file not found. Run 'quadlets setup' to create it, "
+            ".env file not found. Run 'quadlets setup all' to create it, "
             "or 'quadlets secrets decrypt' to restore it from secrets/."
         )
 
@@ -447,15 +461,13 @@ def cmd_secrets_add(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_secrets_audit(_args: argparse.Namespace) -> int:
-    sops_bin = _common.find_sops()
-    print("==> Auditing Secret Files...")
+def audit_secrets(sops_bin: str) -> list[AuditFinding]:
+    """Inspect secret files and git tracking hygiene without printing."""
+    findings: list[AuditFinding] = []
 
     if _common.SECRETS_DIR.is_symlink() and not _common.SECRETS_DIR.is_dir():
-        target = os.readlink(_common.SECRETS_DIR)
-        print(
-            f"  {_common.RED}[BROKEN SYMLINK]{_common.RESET} secrets -> {target}  "
-            f"{_common.CYAN}(target missing; clone/restore secrets repo or update symlink){_common.RESET}"
+        findings.append(
+            AuditFinding("BROKEN SYMLINK", "secrets", os.readlink(_common.SECRETS_DIR))
         )
 
     section_files = set(discover_secret_section_files())
@@ -464,56 +476,35 @@ def cmd_secrets_audit(_args: argparse.Namespace) -> int:
     }
     all_secrets = sorted(section_files | tracked_files)
 
-    if not all_secrets:
-        print("  (no secret files found under `# Secrets` in .gitignore or secrets/)")
     for rel_str in all_secrets:
         plain_path = _common.REPO_DIR / rel_str
         enc_path = _common.SECRETS_DIR / rel_str
         if not plain_path.is_file():
-            print(
-                f"  {_common.YELLOW}[MISSING PLAINTEXT]{_common.RESET} {rel_str}  "
-                f"{_common.CYAN}(run: quadlets secrets decrypt){_common.RESET}"
-            )
+            findings.append(AuditFinding("MISSING PLAINTEXT", rel_str))
             continue
         if not enc_path.is_file():
-            print(
-                f"  {_common.YELLOW}[NOT BACKED UP]{_common.RESET} {rel_str}  "
-                f"{_common.CYAN}(run: quadlets secrets add {rel_str}){_common.RESET}"
-            )
+            findings.append(AuditFinding("NOT BACKED UP", rel_str))
             continue
 
         enc_plain = sops_decrypt_bytes(sops_bin, enc_path)
         if enc_plain is None:
-            print(
-                f"  {_common.YELLOW}[UNDECRYPTABLE]{_common.RESET} {rel_str}  "
-                f"{_common.CYAN}(age key missing?){_common.RESET}"
-            )
+            findings.append(AuditFinding("UNDECRYPTABLE", rel_str))
             continue
 
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp_enc = Path(tmp_str) / plain_path.name
             ok, err = sops_encrypt_to(sops_bin, plain_path, tmp_enc)
             if not ok:
-                print(f"  {_common.RED}[UNENCRYPTABLE]{_common.RESET} {rel_str}")
-                print(f"      {err}")
-                print(
-                    f"      {_common.CYAN}Fix the error then run: quadlets secrets encrypt{_common.RESET}"
-                )
+                findings.append(AuditFinding("UNENCRYPTABLE", rel_str, err))
                 continue
             norm_plain = sops_decrypt_bytes(sops_bin, tmp_enc)
 
         if norm_plain is not None and norm_plain == enc_plain:
-            print(f"  {_common.GREEN}[BACKED UP]{_common.RESET}   {rel_str}")
+            findings.append(AuditFinding("BACKED UP", rel_str))
         elif plain_path.stat().st_mtime > enc_path.stat().st_mtime:
-            print(
-                f"  {_common.RED}[LOCAL EDITS]{_common.RESET} {rel_str}  "
-                f"{_common.CYAN}(plaintext newer, run: quadlets secrets encrypt){_common.RESET}"
-            )
+            findings.append(AuditFinding("LOCAL EDITS", rel_str))
         else:
-            print(
-                f"  {_common.YELLOW}[DRIFTED]{_common.RESET}     {rel_str}  "
-                f"{_common.CYAN}(encrypted newer, run: quadlets secrets decrypt){_common.RESET}"
-            )
+            findings.append(AuditFinding("DRIFTED", rel_str))
 
     if _common.is_git_repo():
         git_tracked_res = _common.run(
@@ -526,32 +517,218 @@ def cmd_secrets_audit(_args: argparse.Namespace) -> int:
             .splitlines()
             if line
         }
-        leaked = sorted(set(all_secrets) & git_tracked)
-        if leaked:
-            print("\nPlaintext secrets TRACKED by git (unsafe in public repos!):")
-            for lfile in leaked:
-                print(
-                    f"  {_common.RED}[TRACKED SECRET]{_common.RESET} {lfile}  <-- Run: git rm --cached {lfile}"
-                )
+        for lfile in sorted(set(all_secrets) & git_tracked):
+            findings.append(AuditFinding("TRACKED SECRET", lfile))
 
         untracked = _common.run(
             ["git", "ls-files", "--others", "--exclude-standard"],
             cwd=_common.REPO_DIR,
             capture=True,
         )
-        exposed = [
-            line
-            for line in (untracked.stdout or b"")
-            .decode("utf-8", errors="replace")
-            .splitlines()
-            if line
-            and EXPOSED_SECRET_RE.search(line)
-            and not EXPOSED_EXCLUDE_RE.search(line)
-        ]
-        if exposed:
-            print("\nUntracked potential secrets (NOT in .gitignore!):")
-            for pfile in exposed:
-                print(
-                    f"  {_common.RED}[EXPOSED]{_common.RESET}     {pfile}  <-- Add to .gitignore before committing!"
-                )
+        for line in (
+            (untracked.stdout or b"").decode("utf-8", errors="replace").splitlines()
+        ):
+            if (
+                line
+                and EXPOSED_SECRET_RE.search(line)
+                and not EXPOSED_EXCLUDE_RE.search(line)
+            ):
+                findings.append(AuditFinding("EXPOSED", line))
+
+    return findings
+
+
+def cmd_secrets_audit(_args: argparse.Namespace) -> int:
+    sops_bin = _common.find_sops()
+    print("==> Auditing Secret Files...")
+
+    findings = audit_secrets(sops_bin)
+    file_kinds = {
+        "BROKEN SYMLINK",
+        "MISSING PLAINTEXT",
+        "NOT BACKED UP",
+        "UNDECRYPTABLE",
+        "UNENCRYPTABLE",
+        "BACKED UP",
+        "LOCAL EDITS",
+        "DRIFTED",
+    }
+    file_findings = [f for f in findings if f.kind in file_kinds]
+    if not file_findings:
+        print("  (no secret files found under `# Secrets` in .gitignore or secrets/)")
+
+    for f in file_findings:
+        if f.kind == "BROKEN SYMLINK":
+            print(
+                f"  {_common.RED}[BROKEN SYMLINK]{_common.RESET} secrets -> {f.detail}  "
+                f"{_common.CYAN}(target missing; clone/restore secrets repo or update symlink){_common.RESET}"
+            )
+        elif f.kind == "MISSING PLAINTEXT":
+            print(
+                f"  {_common.YELLOW}[MISSING PLAINTEXT]{_common.RESET} {f.path}  "
+                f"{_common.CYAN}(run: quadlets secrets decrypt){_common.RESET}"
+            )
+        elif f.kind == "NOT BACKED UP":
+            print(
+                f"  {_common.YELLOW}[NOT BACKED UP]{_common.RESET} {f.path}  "
+                f"{_common.CYAN}(run: quadlets secrets add {f.path}){_common.RESET}"
+            )
+        elif f.kind == "UNDECRYPTABLE":
+            print(
+                f"  {_common.YELLOW}[UNDECRYPTABLE]{_common.RESET} {f.path}  "
+                f"{_common.CYAN}(age key missing?){_common.RESET}"
+            )
+        elif f.kind == "UNENCRYPTABLE":
+            print(f"  {_common.RED}[UNENCRYPTABLE]{_common.RESET} {f.path}")
+            print(f"      {f.detail}")
+            print(
+                f"      {_common.CYAN}Fix the error then run: quadlets secrets encrypt{_common.RESET}"
+            )
+        elif f.kind == "BACKED UP":
+            print(f"  {_common.GREEN}[BACKED UP]{_common.RESET}   {f.path}")
+        elif f.kind == "LOCAL EDITS":
+            print(
+                f"  {_common.RED}[LOCAL EDITS]{_common.RESET} {f.path}  "
+                f"{_common.CYAN}(plaintext newer, run: quadlets secrets encrypt){_common.RESET}"
+            )
+        elif f.kind == "DRIFTED":
+            print(
+                f"  {_common.YELLOW}[DRIFTED]{_common.RESET}     {f.path}  "
+                f"{_common.CYAN}(encrypted newer, run: quadlets secrets decrypt){_common.RESET}"
+            )
+
+    leaked = [f for f in findings if f.kind == "TRACKED SECRET"]
+    if leaked:
+        print("\nPlaintext secrets TRACKED by git (unsafe in public repos!):")
+        for f in leaked:
+            print(
+                f"  {_common.RED}[TRACKED SECRET]{_common.RESET} {f.path}  <-- Run: git rm --cached {f.path}"
+            )
+
+    exposed = [f for f in findings if f.kind == "EXPOSED"]
+    if exposed:
+        print("\nUntracked potential secrets (NOT in .gitignore!):")
+        for f in exposed:
+            print(
+                f"  {_common.RED}[EXPOSED]{_common.RESET}     {f.path}  <-- Add to .gitignore before committing!"
+            )
+    return 0
+
+
+def cmd_secrets_diff(args: argparse.Namespace) -> int:
+    if not _common.SECRETS_DIR.is_dir():
+        raise _common.CLIError("secrets/ directory not found.")
+    sops_bin = _common.find_sops()
+
+    if args.file:
+        rel = resolve_repo_relative(args.file)
+        targets = [rel]
+    else:
+        targets = [p.relative_to(_common.SECRETS_DIR) for p in tracked_secret_files()]
+
+    if not targets:
+        print("No tracked secret files found in secrets/.")
+        return 0
+
+    use_color = sys.stdout.isatty()
+    any_diff = False
+    for rel in targets:
+        plain_path = _common.REPO_DIR / rel
+        enc_path = _common.SECRETS_DIR / rel
+        if not enc_path.is_file():
+            print(f"  {_common.YELLOW}[NOT BACKED UP]{_common.RESET} {rel}")
+            any_diff = True
+            continue
+        if not plain_path.is_file():
+            print(f"  {_common.YELLOW}[MISSING PLAINTEXT]{_common.RESET} {rel}")
+            any_diff = True
+            continue
+
+        enc_plain = sops_decrypt_bytes(sops_bin, enc_path)
+        if enc_plain is None:
+            print(f"  {_common.YELLOW}[UNDECRYPTABLE]{_common.RESET} {rel}")
+            any_diff = True
+            continue
+
+        plain_bytes = plain_path.read_bytes()
+        if plain_bytes == enc_plain:
+            continue
+
+        # Normalize plaintext through sops if possible so formatting-only diffs don't show noise
+        compare_plain = plain_bytes
+        if _common.SOPS_CONFIG.is_file():
+            with tempfile.TemporaryDirectory() as tmp_str:
+                tmp_enc = Path(tmp_str) / plain_path.name
+                ok, _ = sops_encrypt_to(sops_bin, plain_path, tmp_enc)
+                if ok:
+                    norm_plain = sops_decrypt_bytes(sops_bin, tmp_enc)
+                    if norm_plain == enc_plain:
+                        continue
+                    if norm_plain is not None:
+                        compare_plain = norm_plain
+
+        any_diff = True
+        enc_lines = enc_plain.decode("utf-8", errors="replace").splitlines(
+            keepends=True
+        )
+        plain_lines = compare_plain.decode("utf-8", errors="replace").splitlines(
+            keepends=True
+        )
+        diff = difflib.unified_diff(
+            enc_lines,
+            plain_lines,
+            fromfile=f"secrets/{rel} (decrypted)",
+            tofile=f"{rel} (plaintext)",
+        )
+        for line in diff:
+            out = line.rstrip("\n")
+            if use_color:
+                if out.startswith(("+++", "---")):
+                    print(f"{_common.CYAN}{out}{_common.RESET}")
+                elif out.startswith("+"):
+                    print(f"{_common.GREEN}{out}{_common.RESET}")
+                elif out.startswith("-"):
+                    print(f"{_common.RED}{out}{_common.RESET}")
+                elif out.startswith("@@"):
+                    print(f"{_common.YELLOW}{out}{_common.RESET}")
+                else:
+                    print(out)
+            else:
+                print(out)
+
+    if not any_diff:
+        print("All secrets match.")
+    return 0
+
+
+def cmd_secrets_edit(args: argparse.Namespace) -> int:
+    target_arg = args.file or ".env"
+    rel = resolve_repo_relative(target_arg)
+    plain_path = _common.REPO_DIR / rel
+
+    editor_str = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if editor_str:
+        editor_cmd = shlex.split(editor_str)
+    else:
+        for fallback in ("nano", "vi"):
+            if shutil.which(fallback):
+                editor_cmd = [fallback]
+                break
+        else:
+            raise _common.CLIError("No editor found. Set $EDITOR or $VISUAL.")
+
+    before_hash = hashlib.sha256(plain_path.read_bytes()).hexdigest()
+    _common.run([*editor_cmd, str(plain_path)])
+    after_hash = hashlib.sha256(plain_path.read_bytes()).hexdigest()
+
+    if before_hash == after_hash:
+        print("No changes made.")
+        return 0
+
+    if rel == Path(".env"):
+        sync_env_to_podman(list_secrets=False)
+
+    if _common.SOPS_CONFIG.is_file():
+        add_args = argparse.Namespace(file=str(rel), force=False)
+        return cmd_secrets_add(add_args)
     return 0

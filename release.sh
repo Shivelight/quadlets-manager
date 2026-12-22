@@ -200,18 +200,6 @@ if [[ "$DRY_RUN" == "1" ]]; then
     exit 0
 fi
 
-echo "==> Bumping manager/VERSION, manager/init.sh, and manager/CHANGELOG.md to ${NEW_VERSION} and committing..."
-printf "%s\n" "$NEW_VERSION" > "$VERSION_FILE"
-sed -i "s/^MANAGER_VERSION=.*/MANAGER_VERSION=\"${NEW_VERSION}\"/" "$MANAGER_DIR/init.sh"
-if [[ "$PROMOTE_UNRELEASED" == "1" ]]; then
-    promote_unreleased_changelog "$NEW_VERSION" "$RELEASE_DATE" "$CHANGELOG_FILE" "$TMP_ROOT/CHANGELOG.md"
-    mv "$TMP_ROOT/CHANGELOG.md" "$CHANGELOG_FILE"
-fi
-git -C "$REPO_DIR" add manager/VERSION manager/init.sh manager/CHANGELOG.md
-if ! git -C "$REPO_DIR" diff --cached --quiet; then
-    git -C "$REPO_DIR" commit -m "Release quadlets-manager ${TAG}"
-fi
-
 echo "==> Syncing manager/ snapshot to ${MANAGER_REPO_SLUG} (${MANAGER_BRANCH})..."
 CLONE_DIR="$TMP_ROOT/manager-repo"
 if gh repo clone "$MANAGER_REPO_SLUG" "$CLONE_DIR" -- --branch "$MANAGER_BRANCH" --single-branch 2>/dev/null; then
@@ -221,13 +209,18 @@ else
     git -C "$CLONE_DIR" checkout -B "$MANAGER_BRANCH"
 fi
 
-# Sync full manager/ source.
+# Sync full manager/ source with bumped release metadata.
 tar -C "$MANAGER_DIR" \
     --exclude='./.*' \
     --exclude='*/.*' \
     --exclude='__pycache__' \
     --exclude='*.pyc' \
     -cf - . | tar -C "$CLONE_DIR" -xf -
+printf "%s\n" "$NEW_VERSION" > "$CLONE_DIR/VERSION"
+sed -i "s/^MANAGER_VERSION=.*/MANAGER_VERSION=\"${NEW_VERSION}\"/" "$CLONE_DIR/init.sh"
+if [[ "$PROMOTE_UNRELEASED" == "1" ]]; then
+    promote_unreleased_changelog "$NEW_VERSION" "$RELEASE_DATE" "$CHANGELOG_FILE" "$CLONE_DIR/CHANGELOG.md"
+fi
 
 git -C "$CLONE_DIR" add -A
 if ! git -C "$CLONE_DIR" diff --cached --quiet; then
@@ -243,5 +236,17 @@ gh release create "$TAG" \
     --repo "$MANAGER_REPO_SLUG" \
     --title "$TAG" \
     --notes-file "$NOTES_FILE"
+
+echo "==> Bumping manager/VERSION, manager/init.sh, and manager/CHANGELOG.md to ${NEW_VERSION} and committing..."
+printf "%s\n" "$NEW_VERSION" > "$VERSION_FILE"
+sed -i "s/^MANAGER_VERSION=.*/MANAGER_VERSION=\"${NEW_VERSION}\"/" "$MANAGER_DIR/init.sh"
+if [[ "$PROMOTE_UNRELEASED" == "1" ]]; then
+    promote_unreleased_changelog "$NEW_VERSION" "$RELEASE_DATE" "$CHANGELOG_FILE" "$TMP_ROOT/CHANGELOG.md"
+    mv "$TMP_ROOT/CHANGELOG.md" "$CHANGELOG_FILE"
+fi
+git -C "$REPO_DIR" add manager/VERSION manager/init.sh manager/CHANGELOG.md
+if ! git -C "$REPO_DIR" diff --cached --quiet; then
+    git -C "$REPO_DIR" commit -m "Release quadlets-manager ${TAG}"
+fi
 
 echo "==> Released ${TAG} successfully!"

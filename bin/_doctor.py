@@ -6,13 +6,19 @@ import argparse
 import dataclasses
 import getpass
 import os
+import re
 import shutil
 import stat
 import sys
+import time
 from typing import Literal
 
 import _common
+import _secrets
 import _setup
+
+BACKUP_STALE_HOURS = 26
+QUADLET_INFO_RE = re.compile(r"^quadlet-generator\[\d+\]: Loading source ")
 
 Status = Literal["OK", "WARN", "FAIL"]
 
@@ -36,6 +42,21 @@ def is_unit_enabled(unit: str) -> bool:
         ["systemctl", "--user", "is-enabled", unit], capture=True, check=False
     )
     return res.returncode == 0
+
+
+def format_age(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    if secs < 60:
+        return f"{secs}s"
+    mins = secs // 60
+    if mins < 60:
+        return f"{mins}m"
+    hours = mins // 60
+    rem_mins = mins % 60
+    if hours < 48:
+        return f"{hours}h {rem_mins}m" if rem_mins else f"{hours}h"
+    days = hours // 24
+    return f"{days}d"
 
 
 def check_prerequisites() -> list[CheckResult]:
@@ -300,6 +321,35 @@ def check_symlinks_and_systemd() -> list[CheckResult]:
             )
         )
 
+    # Quadlet syntax validation via dryrun
+    try:
+        quadlet_bin = _common.find_quadlet_bin()
+    except _common.CLIError:
+        results.append(
+            CheckResult("WARN", "quadlet syntax", "quadlet binary not found")
+        )
+    else:
+        res = _common.run([quadlet_bin, "-dryrun", "-user"], capture=True, check=False)
+        err_lines = [
+            line.strip()
+            for line in (res.stderr or b"")
+            .decode("utf-8", errors="replace")
+            .splitlines()
+            if line.strip() and not QUADLET_INFO_RE.match(line.strip())
+        ]
+        if res.returncode == 0 and not err_lines:
+            results.append(CheckResult("OK", "quadlet syntax", "valid"))
+        else:
+            first_err = err_lines[0] if err_lines else f"exit {res.returncode}"
+            results.append(
+                CheckResult(
+                    "FAIL",
+                    "quadlet syntax",
+                    first_err,
+                    hint="quadlets dryrun --errors",
+                )
+            )
+
     return results
 
 
@@ -383,7 +433,7 @@ def check_repo_and_secrets() -> list[CheckResult]:
                 "WARN",
                 ".env",
                 "missing",
-                hint="quadlets setup (or quadlets secrets decrypt)",
+                hint="quadlets setup all (or quadlets secrets decrypt)",
             )
         )
     else:
@@ -404,6 +454,58 @@ def check_repo_and_secrets() -> list[CheckResult]:
         else:
             results.append(CheckResult("OK", ".env", "configured"))
 
+    # Secrets audit summary
+    sops_bin = _common.find_binary("sops")
+    if sops_bin and sec_dir.is_dir():
+        findings = _secrets.audit_secrets(str(sops_bin))
+        backed_up = [f for f in findings if f.kind == "BACKED UP"]
+        critical = [
+            f
+            for f in findings
+            if f.kind
+            in {"TRACKED SECRET", "EXPOSED", "UNENCRYPTABLE", "BROKEN SYMLINK"}
+        ]
+        warnings = [
+            f
+            for f in findings
+            if f.kind
+            in {
+                "LOCAL EDITS",
+                "DRIFTED",
+                "NOT BACKED UP",
+                "MISSING PLAINTEXT",
+                "UNDECRYPTABLE",
+            }
+        ]
+        if critical:
+            summary = ", ".join(f"{f.kind}: {f.path}" for f in critical[:3])
+            results.append(
+                CheckResult(
+                    "FAIL",
+                    "secrets audit",
+                    f"{len(critical)} critical ({summary})",
+                    hint="quadlets secrets audit",
+                )
+            )
+        elif warnings:
+            summary = ", ".join(f"{f.kind}: {f.path}" for f in warnings[:3])
+            results.append(
+                CheckResult(
+                    "WARN",
+                    "secrets audit",
+                    f"{len(warnings)} issue(s) ({summary})",
+                    hint="quadlets secrets audit",
+                )
+            )
+        else:
+            results.append(
+                CheckResult(
+                    "OK",
+                    "secrets audit",
+                    f"{len(backed_up)} file(s) backed up, 0 issues",
+                )
+            )
+
     return results
 
 
@@ -415,7 +517,7 @@ def check_backups() -> list[CheckResult]:
                 "WARN",
                 "backup repos",
                 "none configured in backups/repo/",
-                hint="Copy backups/repo/repo.env.example or run: quadlets setup",
+                hint="Copy backups/repo/repo.env.example or run: quadlets setup all",
             )
         )
         return results
@@ -471,6 +573,74 @@ def check_backups() -> list[CheckResult]:
                     hint="quadlets backup schedule",
                 )
             )
+
+    # Backup last run status and freshness
+    res = _common.run(
+        [
+            "systemctl",
+            "--user",
+            "show",
+            "--timestamp=unix",
+            "-p",
+            "ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp",
+            "quadlets-backup.service",
+        ],
+        capture=True,
+        check=False,
+    )
+    if res.returncode == 0:
+        props: dict[str, str] = {}
+        for line in (res.stdout or b"").decode("utf-8", errors="replace").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k.strip()] = v.strip()
+        active = props.get("ActiveState", "")
+        result = props.get("Result", "")
+        exit_status = props.get("ExecMainStatus", "")
+        exit_ts_raw = props.get("ExecMainExitTimestamp", "")
+        if active == "activating":
+            results.append(CheckResult("OK", "backup last run", "running now"))
+        elif not exit_ts_raw or exit_ts_raw == "n/a":
+            results.append(
+                CheckResult(
+                    "WARN",
+                    "backup last run",
+                    "never run yet",
+                    hint="quadlets backup run",
+                )
+            )
+        elif result != "success" or exit_status not in {"", "0"}:
+            results.append(
+                CheckResult(
+                    "FAIL",
+                    "backup last run",
+                    f"failed (result={result or 'unknown'}, exit={exit_status or '?'})",
+                    hint="quadlets logs quadlets-backup",
+                )
+            )
+        elif exit_ts_raw.startswith("@"):
+            try:
+                exit_ts = float(exit_ts_raw[1:])
+            except ValueError:
+                results.append(
+                    CheckResult("OK", "backup last run", f"success ({exit_ts_raw})")
+                )
+            else:
+                age_secs = max(0.0, time.time() - exit_ts)
+                age_str = format_age(age_secs)
+                if age_secs > BACKUP_STALE_HOURS * 3600:
+                    results.append(
+                        CheckResult(
+                            "WARN",
+                            "backup last run",
+                            f"success ({age_str} ago, stale >{BACKUP_STALE_HOURS}h)",
+                            hint="quadlets backup run",
+                        )
+                    )
+                else:
+                    results.append(
+                        CheckResult("OK", "backup last run", f"success ({age_str} ago)")
+                    )
 
     return results
 

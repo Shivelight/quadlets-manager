@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+- Scope `quadlets status` to `quadlets.target` services and timers with color-coded states. Pass `-a/--all` to show unmanaged services.
+- Add service filtering and `--errors` mode to `quadlets dryrun`.
+- Add `quadlets secrets diff [file]` and `quadlets secrets edit [file]`.
+- Add `quadlets shell <service>` and `quadlets exec <service> <cmd...>` container shortcuts.
+- Extend `quadlets doctor` to check backup freshness/status, Quadlet syntax (`quadlet -dryrun`), and `secrets audit` hygiene.
+- Standardize local backup repository configs on `backups/repo/<name>.env.local` (removing `**/local.env` from `.gitignore`).
+- `quadlets setup` now print help, provisioning use `quadlets setup all` and `quadlets setup teardown` to cleanly reverse host wiring while preserving data.
+
 ## [0.3.0] - 2026-12-21
 
 - Remove `manager/setup.sh` and migrate provisioning, tool installation, symlinking, bash completion, and repo initialization into `quadlets setup` and `quadlets init`.

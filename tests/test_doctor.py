@@ -17,6 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 import _common
 import _doctor
+import _secrets
 import _setup
 
 
@@ -99,6 +100,8 @@ class TestDoctorChecks(unittest.TestCase):
                 mock.patch.object(_common, "SYSTEMD_SRC_DIR", sysd_src),
                 mock.patch.object(_common, "BIN_DIR", src_bin),
                 mock.patch.object(_doctor, "is_unit_enabled", return_value=True),
+                mock.patch.object(_common, "find_quadlet_bin", return_value="quadlet"),
+                mock.patch.object(_common, "run", return_value=_ok_proc()),
             ):
                 results = {r.label: r for r in _doctor.check_symlinks_and_systemd()}
 
@@ -107,6 +110,37 @@ class TestDoctorChecks(unittest.TestCase):
                 "legacy top-level symlink", results["quadlets symlink"].detail
             )
             self.assertEqual(results["quadlets symlink"].hint, "quadlets setup link")
+            self.assertEqual(results["quadlet syntax"].status, "OK")
+
+    def test_quadlet_syntax_error_fails_doctor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_proc = subprocess.CompletedProcess(
+                args=[],
+                returncode=1,
+                stdout=b"",
+                stderr=b"quadlet-generator[1]: converting bad.container: unsupported key\n",
+            )
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "XDG_CONFIG_HOME": str(root / "cfg"),
+                        "XDG_DATA_HOME": str(root / "data"),
+                        "QUADLETS_BIN_DIR": str(root / "bin"),
+                    },
+                ),
+                mock.patch.object(_common, "UNITS_DIR", root / "units"),
+                mock.patch.object(_common, "SYSTEMD_SRC_DIR", root / "sysd"),
+                mock.patch.object(_common, "BIN_DIR", root / "srcbin"),
+                mock.patch.object(_doctor, "is_unit_enabled", return_value=True),
+                mock.patch.object(_common, "find_quadlet_bin", return_value="quadlet"),
+                mock.patch.object(_common, "run", return_value=bad_proc),
+            ):
+                results = {r.label: r for r in _doctor.check_symlinks_and_systemd()}
+
+            self.assertEqual(results["quadlet syntax"].status, "FAIL")
+            self.assertIn("unsupported key", results["quadlet syntax"].detail)
 
     def test_repo_and_secrets_checks_broken_symlink_permissions_and_target_conf(
         self,
@@ -153,11 +187,21 @@ class TestDoctorChecks(unittest.TestCase):
                     _common, "SOPS_CONFIG", repo / "secrets" / ".sops.yaml"
                 ),
                 mock.patch.object(_common, "ENV_FILE", repo / ".env"),
+                mock.patch.object(
+                    _common, "find_binary", return_value=Path("/usr/bin/sops")
+                ),
+                mock.patch.object(
+                    _secrets,
+                    "audit_secrets",
+                    return_value=[_secrets.AuditFinding("LOCAL EDITS", ".env")],
+                ),
             ):
                 results2 = {r.label: r for r in _doctor.check_repo_and_secrets()}
 
             self.assertEqual(results2["age key"].status, "WARN")
             self.assertIn("should be 0600", results2["age key"].detail)
+            self.assertEqual(results2["secrets audit"].status, "WARN")
+            self.assertIn("LOCAL EDITS: .env", results2["secrets audit"].detail)
 
     def test_backups_detects_stale_execstart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,7 +212,7 @@ class TestDoctorChecks(unittest.TestCase):
             repo = root / "repo"
             backups_repo = repo / "backups" / "repo"
             backups_repo.mkdir(parents=True)
-            (backups_repo / "local.env").write_text(
+            (backups_repo / "local.env.local").write_text(
                 "RESTIC_REPOSITORY=/srv/r\n", encoding="utf-8"
             )
             bin_dir = repo / "manager" / "bin"
@@ -179,17 +223,51 @@ class TestDoctorChecks(unittest.TestCase):
                 f"ExecStart={bin_dir}/quadlets backup verify\n", encoding="utf-8"
             )
 
+            fresh_props = _ok_proc(
+                b"ActiveState=inactive\nResult=success\nExecMainStatus=0\nExecMainExitTimestamp=@1000000\n"
+            )
             with (
                 mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_cfg)}),
                 mock.patch.object(_common, "BACKUPS_REPO_DIR", backups_repo),
                 mock.patch.object(_common, "BIN_DIR", bin_dir),
                 mock.patch.object(_doctor, "is_unit_enabled", return_value=True),
+                mock.patch.object(_common, "run", return_value=fresh_props),
+                mock.patch.object(_doctor.time, "time", return_value=1003600.0),
             ):
                 results = {r.label: r for r in _doctor.check_backups()}
 
             self.assertEqual(results["quadlets-backup.service"].status, "WARN")
             self.assertIn("stale ExecStart", results["quadlets-backup.service"].detail)
             self.assertEqual(results["quadlets-backup-verify.service"].status, "OK")
+            self.assertEqual(results["backup last run"].status, "OK")
+            self.assertIn("1h ago", results["backup last run"].detail)
+
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_cfg)}),
+                mock.patch.object(_common, "BACKUPS_REPO_DIR", backups_repo),
+                mock.patch.object(_common, "BIN_DIR", bin_dir),
+                mock.patch.object(_doctor, "is_unit_enabled", return_value=True),
+                mock.patch.object(_common, "run", return_value=fresh_props),
+                mock.patch.object(
+                    _doctor.time, "time", return_value=1000000.0 + 30 * 3600
+                ),
+            ):
+                stale_res = {r.label: r for r in _doctor.check_backups()}
+            self.assertEqual(stale_res["backup last run"].status, "WARN")
+            self.assertIn("stale", stale_res["backup last run"].detail)
+
+            failed_props = _ok_proc(
+                b"ActiveState=failed\nResult=exit-code\nExecMainStatus=1\nExecMainExitTimestamp=@1000000\n"
+            )
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_cfg)}),
+                mock.patch.object(_common, "BACKUPS_REPO_DIR", backups_repo),
+                mock.patch.object(_common, "BIN_DIR", bin_dir),
+                mock.patch.object(_doctor, "is_unit_enabled", return_value=True),
+                mock.patch.object(_common, "run", return_value=failed_props),
+            ):
+                fail_res = {r.label: r for r in _doctor.check_backups()}
+            self.assertEqual(fail_res["backup last run"].status, "FAIL")
 
     def test_cmd_doctor_exit_code_reflects_failures(self) -> None:
         ok_list = [_doctor.CheckResult("OK", "item", "good")]

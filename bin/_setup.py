@@ -39,7 +39,6 @@ GITIGNORE_TEMPLATE = """\
 *.local
 *.local.*
 **/*.d/local.conf
-**/local.env
 
 # Backups, Volume Archives & Temporary Files
 *.bak
@@ -70,7 +69,7 @@ SECRET_CONFIGURED=0
 """
 
 REPO_ENV_EXAMPLE_TEMPLATE = """\
-# Copy to <name>.env (encrypted in secrets/) or local.env (host-only, gitignored).
+# Copy to <name>.env (encrypted in secrets/) or <name>.env.local (host-only, gitignored).
 # REPO_ENABLED=1
 # RESTIC_REPOSITORY=s3:https://s3.example.com/my-bucket
 # RESTIC_PASSWORD=change-me
@@ -314,7 +313,7 @@ def install_completion() -> None:
 _quadlets_complete() {{
     local cur="${{COMP_WORDS[COMP_CWORD]}}"
     local repo_dir="{repo_dir}"
-    local top_cmds="init setup doctor reload dryrun status ps start stop restart update logs secrets backup restore self-update"
+    local top_cmds="init setup doctor reload dryrun status ps start stop restart update logs shell exec secrets backup restore self-update"
     if [[ ${{COMP_CWORD}} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$top_cmds" -- "$cur") )
         return 0
@@ -322,14 +321,26 @@ _quadlets_complete() {{
     case "${{COMP_WORDS[1]}}" in
         setup)
             if [[ ${{COMP_CWORD}} -eq 2 ]]; then
-                COMPREPLY=( $(compgen -W "tools link unlink completion --start --tools --force" -- "$cur") )
+                COMPREPLY=( $(compgen -W "all tools link completion teardown" -- "$cur") )
+            elif [[ "${{COMP_WORDS[2]}}" == "all" ]]; then
+                COMPREPLY=( $(compgen -W "--start --no-tools --force -y --yes" -- "$cur") )
             elif [[ "${{COMP_WORDS[2]}}" == "tools" ]]; then
                 COMPREPLY=( $(compgen -W "age sops restic --force" -- "$cur") )
-            else
-                COMPREPLY=( $(compgen -W "--start --tools --force" -- "$cur") )
+            elif [[ "${{COMP_WORDS[2]}}" == "teardown" ]]; then
+                COMPREPLY=( $(compgen -W "-y --yes" -- "$cur") )
             fi
             ;;
-        start|stop|restart|logs)
+        dryrun)
+            if [[ ${{COMP_CWORD}} -eq 2 ]]; then
+                local svcs
+                svcs=$(find "$repo_dir/units" -name '*.container' -exec basename {{}} .container \\; 2>/dev/null)
+                COMPREPLY=( $(compgen -W "$svcs --errors" -- "$cur") )
+            fi
+            ;;
+        status)
+            COMPREPLY=( $(compgen -W "-a --all" -- "$cur") )
+            ;;
+        start|stop|restart|logs|shell|exec)
             if [[ ${{COMP_CWORD}} -eq 2 ]]; then
                 local svcs
                 svcs=$(find "$repo_dir/units" -name '*.container' -exec basename {{}} .container \\; 2>/dev/null)
@@ -341,7 +352,7 @@ _quadlets_complete() {{
             ;;
         secrets)
             if [[ ${{COMP_CWORD}} -eq 2 ]]; then
-                COMPREPLY=( $(compgen -W "sync encrypt decrypt add audit" -- "$cur") )
+                COMPREPLY=( $(compgen -W "sync encrypt decrypt add audit diff edit" -- "$cur") )
             elif [[ "${{COMP_WORDS[2]}}" == "encrypt" || "${{COMP_WORDS[2]}}" == "decrypt" ]]; then
                 COMPREPLY=( $(compgen -W "--force" -- "$cur") )
             elif [[ "${{COMP_WORDS[2]}}" == "add" ]]; then
@@ -350,6 +361,8 @@ _quadlets_complete() {{
                 else
                     COMPREPLY=( $(compgen -f -- "$cur") )
                 fi
+            elif [[ "${{COMP_WORDS[2]}}" == "diff" || "${{COMP_WORDS[2]}}" == "edit" ]]; then
+                COMPREPLY=( $(compgen -f -- "$cur") )
             fi
             ;;
         backup)
@@ -399,10 +412,12 @@ def setup_local_backup_repo() -> None:
     )
     if not repo_pass:
         repo_pass = py_secrets.token_hex(24)
-        print("    Generated random restic password (saved in backups/repo/local.env).")
+        print(
+            "    Generated random restic password (saved in backups/repo/local.env.local)."
+        )
     _common.BACKUPS_REPO_DIR.mkdir(parents=True, exist_ok=True)
     Path(repo_path).mkdir(parents=True, exist_ok=True)
-    local_env = _common.BACKUPS_REPO_DIR / "local.env"
+    local_env = _common.BACKUPS_REPO_DIR / "local.env.local"
     local_env.write_text(
         f"# Local host-only restic repository (gitignored)\n"
         f"RESTIC_REPOSITORY={repo_path}\n"
@@ -410,7 +425,7 @@ def setup_local_backup_repo() -> None:
         encoding="utf-8",
     )
     local_env.chmod(0o600)
-    print("==> Created backups/repo/local.env (chmod 600).")
+    print("==> Created backups/repo/local.env.local (chmod 600).")
 
 
 def ensure_gitignore_entry(entry: str) -> None:
@@ -525,37 +540,141 @@ def cmd_setup_link(_args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_setup_unlink(_args: argparse.Namespace) -> int:
-    sdir = _common.systemd_containers_dir()
-    link_path = _common.systemd_link()
-    # LEGACY: Remove old top-level symlink (~/.config/containers/systemd -> units).
-    if sdir.is_symlink():
-        sdir.unlink()
-        print(f"Removed {sdir}")
-    elif link_path.is_symlink():
-        link_path.unlink()
-        print(f"Removed {link_path}")
-        try:
-            sdir.rmdir()
-        except OSError:
-            pass
-    _common.run(["systemctl", "--user", "disable", "quadlets.target"], check=False)
-    target_link = _common.systemd_user_dir() / "quadlets.target"
-    if target_link.is_symlink():
-        target_link.unlink()
-        print(f"Removed {target_link}")
-    _common.run(["systemctl", "--user", "daemon-reload"])
-    return 0
-
-
 def cmd_setup_completion(_args: argparse.Namespace) -> int:
     install_completion()
     return 0
 
 
-def cmd_setup(args: argparse.Namespace) -> int:
-    print(f"==> Configuring Podman Quadlets from: {_common.REPO_DIR}")
+def cmd_setup_teardown(args: argparse.Namespace) -> int:
+    print(f"==> Quadlets Teardown Plan ({_common.REPO_DIR}):")
+    print("  - Services:   stop quadlets.target (unmanaged Quadlets untouched)")
+    print(
+        "  - Backups:    disable & remove backup/verify timers and auto-update drop-ins"
+    )
+    print(
+        "  - Systemd:    remove quadlets/ & quadlets.target symlinks and reload systemd"
+    )
+    print(
+        "  - CLI:        remove ~/.local/bin symlinks pointing into manager/bin/ & bash completion"
+    )
+    print(
+        "  - Preserved:  volumes, container data, Podman secrets, age keys, tool binaries, repo files"
+    )
 
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise _common.CLIError(
+                "Non-interactive session detected. Pass -y/--yes to run 'quadlets setup teardown' without confirmation."
+            )
+        if not _common.prompt_confirm("Proceed with teardown?", default=False):
+            print("Aborted.")
+            return 0
+
+    print("\n==> Stopping managed containers (quadlets.target)...")
+    _common.run(["systemctl", "--user", "stop", "quadlets.target"], check=False)
+
+    print("==> Disabling and removing backup timers...")
+    try:
+        _backup.main(["schedule", "--disable"])
+    except SystemExit:
+        pass
+
+    sdir = _common.systemd_containers_dir()
+    link_path = _common.systemd_link()
+    # LEGACY: Remove old top-level symlink (~/.config/containers/systemd -> units).
+    if sdir.is_symlink():
+        sdir.unlink()
+        print(f"==> Removed {sdir}")
+    elif link_path.is_symlink():
+        link_path.unlink()
+        print(f"==> Removed {link_path}")
+        try:
+            sdir.rmdir()
+        except OSError:
+            pass
+
+    _common.run(["systemctl", "--user", "disable", "quadlets.target"], check=False)
+    target_link = _common.systemd_user_dir() / "quadlets.target"
+    if target_link.is_symlink():
+        target_link.unlink()
+        print(f"==> Removed {target_link}")
+
+    bin_dir = _common.bin_install_dir()
+    resolved_bin_dir = _common.BIN_DIR.resolve()
+    for src in _common.public_bin_files():
+        dst = bin_dir / src.name
+        if dst.is_symlink() and dst.resolve().parent == resolved_bin_dir:
+            dst.unlink()
+            print(f"==> Removed CLI symlink: {dst}")
+
+    comp_path = _common.completion_file()
+    if comp_path.is_file() or comp_path.is_symlink():
+        comp_path.unlink()
+        print(f"==> Removed bash completion: {comp_path}")
+
+    _common.run(["systemctl", "--user", "daemon-reload"])
+    print(
+        "\n==> Teardown complete! Re-attach anytime with: ./manager/bin/quadlets setup all"
+    )
+    return 0
+
+
+def pending_tools(*, force: bool = False) -> list[str]:
+    """Return pinned tools that are missing or below their pinned version."""
+    if force:
+        return list(ALL_TOOLS)
+    bin_dir = _common.bin_install_dir()
+    needed: list[str] = []
+    for tool in ALL_TOOLS:
+        ver = _common.pinned_tool_version(tool)
+        check_bins = ("age", "age-keygen") if tool == "age" else (tool,)
+        all_present = all(
+            (bin_dir / b).is_file() and os.access(bin_dir / b, os.X_OK)
+            for b in check_bins
+        )
+        if not (all_present and binary_matches_version(bin_dir / tool, ver)):
+            needed.append(tool)
+    return needed
+
+
+def print_setup_plan(args: argparse.Namespace) -> None:
+    print(f"==> Quadlets Setup Plan ({_common.REPO_DIR}):")
+    if args.no_tools:
+        print("  - Tools:     skip (--no-tools)")
+    else:
+        to_install = pending_tools(force=args.force)
+        if to_install:
+            verb = "reinstall" if args.force else "install/update"
+            print(f"  - Tools:     {verb} {', '.join(to_install)}")
+        else:
+            print("  - Tools:     all pinned tools up to date (age, sops, restic)")
+
+    print(
+        "  - Systemd:   enable lingering, link units/ & quadlets.target, enable podman-auto-update.timer"
+    )
+    print(
+        "  - CLI:       link manager/bin/* into ~/.local/bin and install bash completion"
+    )
+
+    if _common.SECRETS_DIR.is_dir() and not _common.ENV_FILE.is_file():
+        print(
+            "  - Secrets:   restore missing files from secrets/ and sync .env to Podman"
+        )
+    elif _common.ENV_FILE.is_file():
+        print("  - Secrets:   sync .env to Podman vault")
+    else:
+        print("  - Secrets:   skip (.env not present)")
+
+    if _common.has_configured_backup_repos():
+        print("  - Backups:   schedule database backup & verify timers")
+    else:
+        print("  - Backups:   no repos configured in backups/repo/")
+
+    if args.start:
+        print("  - Services:  start quadlets.target")
+
+
+def cmd_setup_all(args: argparse.Namespace) -> int:
     if not shutil.which("systemctl"):
         raise _common.CLIError(
             "systemctl is not available. Systemd is required for Quadlets."
@@ -563,7 +682,26 @@ def cmd_setup(args: argparse.Namespace) -> int:
     if not shutil.which("podman"):
         raise _common.CLIError("podman is not installed. Please install podman first.")
 
-    if args.tools:
+    if _common.SECRETS_DIR.is_symlink() and not _common.SECRETS_DIR.is_dir():
+        broken_target = os.readlink(_common.SECRETS_DIR)
+        raise _common.CLIError(
+            f"secrets symlink is broken: {_common.SECRETS_DIR} -> {broken_target}\n"
+            f"       Clone/restore your private secrets repo to '{broken_target}' or update the symlink, then re-run."
+        )
+
+    print_setup_plan(args)
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise _common.CLIError(
+                "Non-interactive session detected. Pass -y/--yes to run 'quadlets setup all' without confirmation."
+            )
+        if not _common.prompt_confirm("Proceed with setup?", default=False):
+            print("Aborted.")
+            return 0
+
+    print(f"\n==> Configuring Podman Quadlets from: {_common.REPO_DIR}")
+
+    if not args.no_tools:
         install_tools(ALL_TOOLS, force=args.force)
 
     check_and_enable_linger()
@@ -574,13 +712,6 @@ def cmd_setup(args: argparse.Namespace) -> int:
             ["git", "submodule", "update", "--init", "--recursive"],
             cwd=_common.REPO_DIR,
             check=False,
-        )
-
-    if _common.SECRETS_DIR.is_symlink() and not _common.SECRETS_DIR.is_dir():
-        broken_target = os.readlink(_common.SECRETS_DIR)
-        raise _common.CLIError(
-            f"secrets symlink is broken: {_common.SECRETS_DIR} -> {broken_target}\n"
-            f"       Clone/restore your private secrets repo to '{broken_target}' or update the symlink, then re-run."
         )
 
     if _common.SECRETS_DIR.is_dir() and not _common.ENV_FILE.is_file():
@@ -607,10 +738,10 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
     if not _common.has_configured_backup_repos():
         print(
-            "==> No backup repositories configured in backups/repo/ (note: local.env is gitignored)."
+            "==> No backup repositories configured in backups/repo/ (note: *.env.local is gitignored)."
         )
         if sys.stdin.isatty() and _common.prompt_confirm(
-            "Configure a local restic backup repo (backups/repo/local.env) now?",
+            "Configure a local restic backup repo (backups/repo/local.env.local) now?",
             default=False,
         ):
             setup_local_backup_repo()
@@ -691,7 +822,7 @@ def cmd_init(_args: argparse.Namespace) -> int:
 
     if not _common.has_configured_backup_repos():
         if _common.prompt_confirm(
-            "Set up a local restic backup repo (backups/repo/local.env, gitignored)?",
+            "Set up a local restic backup repo (backups/repo/local.env.local, gitignored)?",
             default=True,
         ):
             setup_local_backup_repo()
@@ -705,6 +836,8 @@ def cmd_init(_args: argparse.Namespace) -> int:
     print("\n==> Initialization complete!")
     print("Next steps:")
     print("  1. Add your quadlet units under units/")
-    print("  2. Edit .env (from .env.example) and run: ./manager/bin/quadlets setup")
+    print(
+        "  2. Edit .env (from .env.example) and run: ./manager/bin/quadlets setup all"
+    )
     print("  3. Encrypt secrets with: quadlets secrets add .env")
     return 0
