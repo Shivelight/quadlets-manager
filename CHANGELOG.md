@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-24
+
+- Create `.env` during `quadlets init` instead of `.env.example`.
+- Warn on broken `secrets` symlink in `quadlets init` and offer to create the target directory before running SOPS/age setup.
+- Offer to run host setup (`quadlets setup all`) at the end of `quadlets init` and print hands-on next steps.
+- Skip Podman secret sync with a warning during `quadlets setup all` when `SECRET_CONFIGURED=0` instead of aborting setup.
+
 ## [0.4.0] - 2026-12-22
 
 - Scope `quadlets status` to `quadlets.target` services and timers with color-coded states. Pass `-a/--all` to show unmanaged services.

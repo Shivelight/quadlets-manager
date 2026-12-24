@@ -629,6 +629,85 @@ class TestSetupToolsAndLinks(unittest.TestCase):
                 else:
                     m_tools.assert_not_called()
 
+        # SECRET_CONFIGURED=0 warns and skips Podman secret sync instead of aborting setup
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".env").write_text("SECRET_CONFIGURED=0\n", encoding="utf-8")
+            buf_warn = io.StringIO()
+            with (
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "SECRETS_DIR", repo / "secrets"),
+                mock.patch.object(_common, "ENV_FILE", repo / ".env"),
+                mock.patch.object(
+                    _common, "BACKUPS_REPO_DIR", repo / "backups" / "repo"
+                ),
+                mock.patch.object(_setup.shutil, "which", return_value="/usr/bin/x"),
+                mock.patch.object(_setup, "print_setup_plan"),
+                mock.patch.object(_setup, "check_and_enable_linger"),
+                mock.patch.object(_setup, "link_quadlets") as m_link2,
+                mock.patch.object(_setup, "install_completion"),
+                mock.patch.object(_setup._secrets, "sync_env_to_podman") as m_sync,
+                mock.patch.object(_setup.sys.stdin, "isatty", return_value=False),
+                mock.patch.object(
+                    _common,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, b"", b""),
+                ),
+                redirect_stdout(buf_warn),
+            ):
+                rc = _setup.cmd_setup_all(
+                    argparse.Namespace(
+                        start=False, no_tools=True, force=False, yes=True
+                    )
+                )
+            self.assertEqual(rc, 0)
+            m_sync.assert_not_called()
+            m_link2.assert_called_once()
+            self.assertIn("Skipping Podman secret sync", buf_warn.getvalue())
+
+    def test_init_creates_env_and_repairs_broken_secrets_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            missing_target = root / "ext-secrets"
+            (repo / "secrets").symlink_to("../ext-secrets")
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "UNITS_DIR", repo / "units"),
+                mock.patch.object(_common, "SECRETS_DIR", repo / "secrets"),
+                mock.patch.object(_common, "GITIGNORE_FILE", repo / ".gitignore"),
+                mock.patch.object(_common, "ENV_FILE", repo / ".env"),
+                mock.patch.object(
+                    _common, "BACKUPS_REPO_DIR", repo / "backups" / "repo"
+                ),
+                mock.patch.object(_common, "is_git_repo", return_value=True),
+                mock.patch.object(
+                    _common, "find_binary", return_value=Path("/usr/bin/restic")
+                ),
+                mock.patch.object(
+                    _common, "prompt_confirm", side_effect=[True, False, True]
+                ),
+                mock.patch.object(_setup.shutil, "which", return_value="/usr/bin/x"),
+                mock.patch.object(_setup, "setup_sops_and_age") as m_sops,
+                mock.patch.object(_setup, "cmd_setup_all", return_value=0) as m_setup,
+                redirect_stdout(buf),
+            ):
+                rc = _setup.cmd_init(argparse.Namespace())
+
+            self.assertEqual(rc, 0)
+            self.assertTrue((repo / ".env").is_file())
+            self.assertFalse((repo / ".env.example").exists())
+            self.assertIn(
+                "SECRET_CONFIGURED=0", (repo / ".env").read_text(encoding="utf-8")
+            )
+            self.assertIn("broken symlink", buf.getvalue())
+            self.assertTrue(missing_target.is_dir())
+            m_sops.assert_called_once()
+            m_setup.assert_called_once()
+
 
 class TestCliParser(unittest.TestCase):
     def test_setup_and_new_top_level_commands(self) -> None:

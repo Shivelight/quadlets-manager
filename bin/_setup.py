@@ -61,7 +61,7 @@ __pycache__/
 /backups/repo/*.env
 """
 
-ENV_EXAMPLE_TEMPLATE = """\
+ENV_TEMPLATE = """\
 # Set to 1 or remove the line once real credentials are configured.
 SECRET_CONFIGURED=0
 
@@ -443,13 +443,17 @@ def scaffold_base_files() -> None:
     scaffolds = (
         (_common.UNITS_DIR / "container.d" / "target.conf", TARGET_CONF_TEMPLATE),
         (_common.GITIGNORE_FILE, GITIGNORE_TEMPLATE),
-        (_common.REPO_DIR / ".env.example", ENV_EXAMPLE_TEMPLATE),
         (_common.BACKUPS_REPO_DIR / "repo.env.example", REPO_ENV_EXAMPLE_TEMPLATE),
     )
     for path, content in scaffolds:
         if not path.exists():
             path.write_text(content, encoding="utf-8")
             print(f"==> Created {path.relative_to(_common.REPO_DIR)}")
+
+    if not _common.ENV_FILE.exists():
+        _common.ENV_FILE.write_text(ENV_TEMPLATE, encoding="utf-8")
+        _common.ENV_FILE.chmod(0o600)
+        print("==> Created .env (chmod 600)")
 
 
 def check_and_enable_linger() -> None:
@@ -637,6 +641,17 @@ def pending_tools(*, force: bool = False) -> list[str]:
     return needed
 
 
+def env_has_placeholder_sentinel() -> bool:
+    if not _common.ENV_FILE.is_file():
+        return False
+    sentinel: str | None = None
+    for raw_line in _common.ENV_FILE.read_text(encoding="utf-8").splitlines():
+        s = raw_line.strip()
+        if s.startswith("SECRET_CONFIGURED="):
+            sentinel = s.split("=", 1)[1].strip()
+    return sentinel == "0"
+
+
 def print_setup_plan(args: argparse.Namespace) -> None:
     print(f"==> Quadlets Setup Plan ({_common.REPO_DIR}):")
     if args.no_tools:
@@ -660,6 +675,8 @@ def print_setup_plan(args: argparse.Namespace) -> None:
         print(
             "  - Secrets:   restore missing files from secrets/ and sync .env to Podman"
         )
+    elif env_has_placeholder_sentinel():
+        print("  - Secrets:   skip sync (.env still has SECRET_CONFIGURED=0)")
     elif _common.ENV_FILE.is_file():
         print("  - Secrets:   sync .env to Podman vault")
     else:
@@ -718,7 +735,16 @@ def cmd_setup_all(args: argparse.Namespace) -> int:
         _secrets.restore_missing_secrets()
 
     if _common.ENV_FILE.is_file():
-        _secrets.sync_env_to_podman(list_secrets=False)
+        if env_has_placeholder_sentinel():
+            print(
+                f"{_common.YELLOW}WARN:{_common.RESET} Skipping Podman secret sync (.env has SECRET_CONFIGURED=0)."
+            )
+            print(
+                "      Edit .env (set SECRET_CONFIGURED=1 or remove that line), then run:"
+            )
+            print("        quadlets secrets sync && quadlets secrets add .env")
+        else:
+            _secrets.sync_env_to_podman(list_secrets=False)
 
     link_quadlets(reload_systemd=True)
 
@@ -775,7 +801,20 @@ def cmd_init(_args: argparse.Namespace) -> int:
     scaffold_base_files()
 
     print("\n==> Secrets strategy")
-    if _common.SECRETS_DIR.exists() or _common.SECRETS_DIR.is_symlink():
+    if _common.SECRETS_DIR.is_symlink() and not _common.SECRETS_DIR.is_dir():
+        raw_target = os.readlink(_common.SECRETS_DIR)
+        resolved_target = Path(raw_target).expanduser()
+        if not resolved_target.is_absolute():
+            resolved_target = (_common.REPO_DIR / resolved_target).resolve()
+        print(
+            f"{_common.YELLOW}WARN:{_common.RESET} secrets is a broken symlink -> {raw_target} (missing: {resolved_target})"
+        )
+        if _common.prompt_confirm(
+            f"Create target directory '{resolved_target}' now?", default=True
+        ):
+            resolved_target.mkdir(parents=True, exist_ok=True)
+            print(f"==> Created {resolved_target}")
+    elif _common.SECRETS_DIR.exists():
         print("    secrets/ already exists.")
     else:
         print("  1) Committed secrets/ folder in this repo (best for private repos)")
@@ -833,11 +872,34 @@ def cmd_init(_args: argparse.Namespace) -> int:
         "backups/repo/remote.env and run: quadlets secrets add backups/repo/remote.env"
     )
 
+    ran_setup = False
+    if shutil.which("systemctl") and shutil.which("podman"):
+        print("\n==> Host setup")
+        if _common.prompt_confirm(
+            "Run host setup now (link CLI, units, completion, timers)?", default=True
+        ):
+            cmd_setup_all(
+                argparse.Namespace(start=False, no_tools=True, force=False, yes=True)
+            )
+            ran_setup = True
+
     print("\n==> Initialization complete!")
     print("Next steps:")
-    print("  1. Add your quadlet units under units/")
+    step = 1
+    if not ran_setup:
+        print(f"  {step}. Wire up this host with: ./manager/bin/quadlets setup all")
+        step += 1
     print(
-        "  2. Edit .env (from .env.example) and run: ./manager/bin/quadlets setup all"
+        f"  {step}. Edit .env (set SECRET_CONFIGURED=1 or remove that line) and sync + encrypt:"
     )
-    print("  3. Encrypt secrets with: quadlets secrets add .env")
+    print(
+        "       quadlets secrets edit      # opens .env, syncs to Podman, and encrypts"
+    )
+    print("     (or manually: quadlets secrets sync && quadlets secrets add .env)")
+    step += 1
+    print(
+        f"  {step}. Add your Quadlet units under units/ and validate with: quadlets dryrun --errors"
+    )
+    step += 1
+    print(f"  {step}. Verify everything with: quadlets doctor")
     return 0
