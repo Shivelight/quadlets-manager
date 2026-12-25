@@ -25,6 +25,7 @@ GITIGNORE_FILE = REPO_DIR / ".gitignore"
 VERSION_FILE = MANAGER_DIR / "VERSION"
 SYSTEMD_SRC_DIR = MANAGER_DIR / "systemd"
 BACKUPS_REPO_DIR = REPO_DIR / "backups" / "repo"
+BACKUPS_TARGETS_DIR = REPO_DIR / "backups" / "targets.d"
 
 MANAGER_REPO_SLUG = "Shivelight/quadlets-manager"
 RELEASES_BASE_URL = f"https://github.com/{MANAGER_REPO_SLUG}/releases/download"
@@ -40,6 +41,7 @@ RESTIC_VERSION = "0.20.0"
 RED = "\033[31m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
+BLUE_BOLD = "\033[1;34m"
 CYAN = "\033[36m"
 RESET = "\033[0m"
 
@@ -248,6 +250,49 @@ def has_configured_backup_repos() -> bool:
         for pattern in ("*.env", "*.env.local")
         for p in BACKUPS_REPO_DIR.glob(pattern)
     )
+
+
+def any_container_matches(pattern: str) -> bool:
+    """Return True if any .container file under units/ contains a line matching pattern."""
+    if not UNITS_DIR.is_dir():
+        return False
+    rx = re.compile(pattern)
+    for path in UNITS_DIR.rglob("*.container"):
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if rx.match(line.strip()):
+                return True
+    return False
+
+
+def repo_uses_secrets() -> bool:
+    """Infer whether this repository uses secrets (.env, secrets/, or Secret= in units)."""
+    return (
+        SECRETS_DIR.exists()
+        or SECRETS_DIR.is_symlink()
+        or ENV_FILE.is_file()
+        or any_container_matches(r"^Secret=")
+    )
+
+
+def repo_uses_backups() -> bool:
+    """Infer whether this repository uses database backups (repos, targets.d, or backup.engine)."""
+    if has_configured_backup_repos():
+        return True
+    if BACKUPS_TARGETS_DIR.is_dir() and any(BACKUPS_TARGETS_DIR.glob("*.json")):
+        return True
+    return any_container_matches(r"^Label=backup\.engine=")
+
+
+def required_tools() -> list[str]:
+    """Return the subset of pinned tools (age, sops, restic) needed by this repository."""
+    tools: list[str] = []
+    if repo_uses_secrets():
+        tools.extend(["age", "sops"])
+    if repo_uses_backups():
+        tools.append("restic")
+    return tools
 
 
 def prompt_read(prompt: str, default: str = "") -> str:

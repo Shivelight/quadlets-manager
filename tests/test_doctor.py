@@ -45,6 +45,9 @@ class TestDoctorChecks(unittest.TestCase):
             }
             with (
                 mock.patch.object(
+                    _common, "required_tools", return_value=["age", "sops", "restic"]
+                ),
+                mock.patch.object(
                     _common,
                     "find_binary",
                     side_effect=lambda name: {
@@ -231,6 +234,7 @@ class TestDoctorChecks(unittest.TestCase):
                 mock.patch.object(_common, "BACKUPS_REPO_DIR", backups_repo),
                 mock.patch.object(_common, "BIN_DIR", bin_dir),
                 mock.patch.object(_doctor, "is_unit_enabled", return_value=True),
+                mock.patch.object(_doctor, "is_unit_active", return_value=False),
                 mock.patch.object(_common, "run", return_value=fresh_props),
                 mock.patch.object(_doctor.time, "time", return_value=1003600.0),
             ):
@@ -239,6 +243,8 @@ class TestDoctorChecks(unittest.TestCase):
             self.assertEqual(results["quadlets-backup.service"].status, "WARN")
             self.assertIn("stale ExecStart", results["quadlets-backup.service"].detail)
             self.assertEqual(results["quadlets-backup-verify.service"].status, "OK")
+            self.assertEqual(results["quadlets-backup.timer"].status, "WARN")
+            self.assertIn("inactive", results["quadlets-backup.timer"].detail)
             self.assertEqual(results["backup last run"].status, "OK")
             self.assertIn("1h ago", results["backup last run"].detail)
 
@@ -268,6 +274,33 @@ class TestDoctorChecks(unittest.TestCase):
             ):
                 fail_res = {r.label: r for r in _doctor.check_backups()}
             self.assertEqual(fail_res["backup last run"].status, "FAIL")
+
+    def test_minimalist_repo_has_zero_warnings_in_doctor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            units = repo / "units"
+            (units / "container.d").mkdir(parents=True)
+            (units / "container.d" / "target.conf").write_text(
+                "[Unit]\n", encoding="utf-8"
+            )
+            with (
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "UNITS_DIR", units),
+                mock.patch.object(_common, "SECRETS_DIR", repo / "secrets"),
+                mock.patch.object(_common, "ENV_FILE", repo / ".env"),
+                mock.patch.object(
+                    _common, "BACKUPS_REPO_DIR", repo / "backups" / "repo"
+                ),
+                mock.patch.object(
+                    _common, "BACKUPS_TARGETS_DIR", repo / "backups" / "targets.d"
+                ),
+            ):
+                tools = _doctor.check_pinned_tools()
+                sec = _doctor.check_repo_and_secrets()
+                bkp = _doctor.check_backups()
+
+            for item in [*tools, *sec, *bkp]:
+                self.assertEqual(item.status, "OK", f"Unexpected non-OK: {item}")
 
     def test_cmd_doctor_exit_code_reflects_failures(self) -> None:
         ok_list = [_doctor.CheckResult("OK", "item", "good")]

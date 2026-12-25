@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+- Start backup timers immediately when `quadlets setup all --start` is passed, and list pending actions (unconfigured `.env`, inactive backup timers, missing `age` key, `PATH`) at the end of `quadlets setup all` and `quadlets init`.
+- Auto-detect repo features (`secrets/`, `.env`, `Secret=`, `backup.engine`, `backups/`) so `quadlets init`, `quadlets setup all`, and `quadlets doctor` skip unused tools, prompts, and warnings for minimalist or partial repos.
+- Check timer active state (not just enabled state) in `quadlets doctor` for `podman-auto-update.timer` and backup timers.
+- Guard `quadlets secrets` and `quadlets backup`/`restore` on repos without those features configured (warn on read-only inspection, fail cleanly with a `quadlets init` hint on action commands).
+- Remove heuristic `[EXPOSED]` regex guessing from `quadlets secrets audit` and `quadlets doctor` to avoid false positives (keep deterministic `[TRACKED SECRET]` checks).
+- Show the active repository path in `quadlets` help output and `quadlets --version`.
+
 ## [0.4.1] - 2026-12-24
 
 - Create `.env` during `quadlets init` instead of `.env.example`.

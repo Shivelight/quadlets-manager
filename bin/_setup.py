@@ -438,22 +438,30 @@ def ensure_gitignore_entry(entry: str) -> None:
 
 def scaffold_base_files() -> None:
     (_common.UNITS_DIR / "container.d").mkdir(parents=True, exist_ok=True)
-    _common.BACKUPS_REPO_DIR.mkdir(parents=True, exist_ok=True)
 
     scaffolds = (
         (_common.UNITS_DIR / "container.d" / "target.conf", TARGET_CONF_TEMPLATE),
         (_common.GITIGNORE_FILE, GITIGNORE_TEMPLATE),
-        (_common.BACKUPS_REPO_DIR / "repo.env.example", REPO_ENV_EXAMPLE_TEMPLATE),
     )
     for path, content in scaffolds:
         if not path.exists():
             path.write_text(content, encoding="utf-8")
             print(f"==> Created {path.relative_to(_common.REPO_DIR)}")
 
+
+def scaffold_env_file() -> None:
     if not _common.ENV_FILE.exists():
         _common.ENV_FILE.write_text(ENV_TEMPLATE, encoding="utf-8")
         _common.ENV_FILE.chmod(0o600)
         print("==> Created .env (chmod 600)")
+
+
+def scaffold_backups_example() -> None:
+    _common.BACKUPS_REPO_DIR.mkdir(parents=True, exist_ok=True)
+    example = _common.BACKUPS_REPO_DIR / "repo.env.example"
+    if not example.exists():
+        example.write_text(REPO_ENV_EXAMPLE_TEMPLATE, encoding="utf-8")
+        print(f"==> Created {example.relative_to(_common.REPO_DIR)}")
 
 
 def check_and_enable_linger() -> None:
@@ -623,13 +631,15 @@ def cmd_setup_teardown(args: argparse.Namespace) -> int:
     return 0
 
 
-def pending_tools(*, force: bool = False) -> list[str]:
-    """Return pinned tools that are missing or below their pinned version."""
+def pending_tools(
+    tools: Sequence[str] = ALL_TOOLS, *, force: bool = False
+) -> list[str]:
+    """Return pinned tools from `tools` that are missing or below their pinned version."""
     if force:
-        return list(ALL_TOOLS)
+        return list(tools)
     bin_dir = _common.bin_install_dir()
     needed: list[str] = []
-    for tool in ALL_TOOLS:
+    for tool in tools:
         ver = _common.pinned_tool_version(tool)
         check_bins = ("age", "age-keygen") if tool == "age" else (tool,)
         all_present = all(
@@ -654,15 +664,20 @@ def env_has_placeholder_sentinel() -> bool:
 
 def print_setup_plan(args: argparse.Namespace) -> None:
     print(f"==> Quadlets Setup Plan ({_common.REPO_DIR}):")
+    req_tools = _common.required_tools()
     if args.no_tools:
         print("  - Tools:     skip (--no-tools)")
+    elif not req_tools:
+        print("  - Tools:     none required by this repo")
     else:
-        to_install = pending_tools(force=args.force)
+        to_install = pending_tools(req_tools, force=args.force)
         if to_install:
             verb = "reinstall" if args.force else "install/update"
             print(f"  - Tools:     {verb} {', '.join(to_install)}")
         else:
-            print("  - Tools:     all pinned tools up to date (age, sops, restic)")
+            print(
+                f"  - Tools:     all required tools up to date ({', '.join(req_tools)})"
+            )
 
     print(
         "  - Systemd:   enable lingering, link units/ & quadlets.target, enable podman-auto-update.timer"
@@ -671,7 +686,9 @@ def print_setup_plan(args: argparse.Namespace) -> None:
         "  - CLI:       link manager/bin/* into ~/.local/bin and install bash completion"
     )
 
-    if _common.SECRETS_DIR.is_dir() and not _common.ENV_FILE.is_file():
+    if not _common.repo_uses_secrets():
+        print("  - Secrets:   not used by this repo")
+    elif _common.SECRETS_DIR.is_dir() and not _common.ENV_FILE.is_file():
         print(
             "  - Secrets:   restore missing files from secrets/ and sync .env to Podman"
         )
@@ -682,8 +699,15 @@ def print_setup_plan(args: argparse.Namespace) -> None:
     else:
         print("  - Secrets:   skip (.env not present)")
 
-    if _common.has_configured_backup_repos():
-        print("  - Backups:   schedule database backup & verify timers")
+    if not _common.repo_uses_backups():
+        print("  - Backups:   not used (no backup targets)")
+    elif _common.has_configured_backup_repos():
+        if args.start:
+            print("  - Backups:   schedule & start database backup & verify timers")
+        else:
+            print(
+                "  - Backups:   enable database backup & verify timers (not started until --start or 'quadlets backup schedule')"
+            )
     else:
         print("  - Backups:   no repos configured in backups/repo/")
 
@@ -691,7 +715,8 @@ def print_setup_plan(args: argparse.Namespace) -> None:
         print("  - Services:  start quadlets.target")
 
 
-def cmd_setup_all(args: argparse.Namespace) -> int:
+def run_setup_all(args: argparse.Namespace) -> list[str] | None:
+    """Execute full host provisioning; return pending action notes, or None if aborted."""
     if not shutil.which("systemctl"):
         raise _common.CLIError(
             "systemctl is not available. Systemd is required for Quadlets."
@@ -714,12 +739,14 @@ def cmd_setup_all(args: argparse.Namespace) -> int:
             )
         if not _common.prompt_confirm("Proceed with setup?", default=False):
             print("Aborted.")
-            return 0
+            return None
 
+    pending: list[str] = []
     print(f"\n==> Configuring Podman Quadlets from: {_common.REPO_DIR}")
 
-    if not args.no_tools:
-        install_tools(ALL_TOOLS, force=args.force)
+    req_tools = _common.required_tools()
+    if not args.no_tools and req_tools:
+        install_tools(req_tools, force=args.force)
 
     check_and_enable_linger()
 
@@ -731,18 +758,27 @@ def cmd_setup_all(args: argparse.Namespace) -> int:
             check=False,
         )
 
+    secrets_ready = True
     if _common.SECRETS_DIR.is_dir() and not _common.ENV_FILE.is_file():
-        _secrets.restore_missing_secrets()
+        restored = _secrets.restore_missing_secrets()
+        if not restored:
+            secrets_ready = False
+            pending.append(
+                f"Encrypted secrets were not restored (restore {_common.age_keys_file()}, "
+                "then run: quadlets secrets decrypt)"
+            )
 
     if _common.ENV_FILE.is_file():
         if env_has_placeholder_sentinel():
+            secrets_ready = False
             print(
                 f"{_common.YELLOW}WARN:{_common.RESET} Skipping Podman secret sync (.env has SECRET_CONFIGURED=0)."
             )
-            print(
-                "      Edit .env (set SECRET_CONFIGURED=1 or remove that line), then run:"
+            pending.append(
+                ".env still has SECRET_CONFIGURED=0 (Podman secret sync skipped). "
+                "Edit it and sync + encrypt with: quadlets secrets edit "
+                "(or manually: quadlets secrets sync && quadlets secrets add .env)"
             )
-            print("        quadlets secrets sync && quadlets secrets add .env")
         else:
             _secrets.sync_env_to_podman(list_secrets=False)
 
@@ -762,28 +798,66 @@ def cmd_setup_all(args: argparse.Namespace) -> int:
 
     install_completion()
 
-    if not _common.has_configured_backup_repos():
-        print(
-            "==> No backup repositories configured in backups/repo/ (note: *.env.local is gitignored)."
+    bin_dir = _common.bin_install_dir()
+    if str(bin_dir) not in os.environ.get("PATH", "").split(os.pathsep):
+        pending.append(
+            f"{bin_dir} is not in PATH yet. Run 'export PATH=\"{bin_dir}:$PATH\"' "
+            "or open a new login shell to invoke 'quadlets' directly."
         )
-        if sys.stdin.isatty() and _common.prompt_confirm(
-            "Configure a local restic backup repo (backups/repo/local.env.local) now?",
-            default=False,
-        ):
-            setup_local_backup_repo()
 
-    if _common.find_binary("restic") and _common.has_configured_backup_repos():
-        print("==> Scheduling database backup timers...")
-        try:
-            _backup.main(["schedule", "--no-start"])
-        except SystemExit:
-            pass
+    if _common.repo_uses_backups():
+        if not _common.has_configured_backup_repos():
+            print(
+                "==> No backup repositories configured in backups/repo/ (note: *.env.local is gitignored)."
+            )
+            if sys.stdin.isatty() and _common.prompt_confirm(
+                "Configure a local restic backup repo (backups/repo/local.env.local) now?",
+                default=False,
+            ):
+                setup_local_backup_repo()
+
+        if _common.find_binary("restic") and _common.has_configured_backup_repos():
+            schedule_args = ["schedule"] if args.start else ["schedule", "--no-start"]
+            print("==> Scheduling database backup timers...")
+            try:
+                _backup.main(schedule_args)
+            except SystemExit:
+                pass
+            if not args.start:
+                active_res = _common.run(
+                    ["systemctl", "--user", "is-active", "quadlets-backup.timer"],
+                    capture=True,
+                    check=False,
+                )
+                if active_res.returncode != 0:
+                    pending.append(
+                        "Backup timers are enabled but not started yet. "
+                        "Once your database services are running, start them with: quadlets backup schedule"
+                    )
 
     if args.start:
-        print("==> Starting containers (quadlets.target)...")
-        _common.run(["systemctl", "--user", "start", "quadlets.target"])
+        if not secrets_ready:
+            print(
+                f"{_common.YELLOW}WARN:{_common.RESET} Skipping 'quadlets start' because secrets are not configured yet."
+            )
+            pending.append("Start services once secrets are ready: quadlets start")
+        else:
+            print("==> Starting containers (quadlets.target)...")
+            _common.run(["systemctl", "--user", "start", "quadlets.target"])
+
+    return pending
+
+
+def cmd_setup_all(args: argparse.Namespace) -> int:
+    pending = run_setup_all(args)
+    if pending is None:
+        return 0
 
     print("\n==> Provisioning complete!")
+    if pending:
+        print(f"{_common.YELLOW}Pending actions:{_common.RESET}")
+        for note in pending:
+            print(f"  - {note}")
     print("Helpful commands:")
     print("  quadlets doctor    # Verify symlinks, tools, secrets, and timers")
     print("  quadlets start     # Start all containers (quadlets.target)")
@@ -809,8 +883,11 @@ def cmd_init(_args: argparse.Namespace) -> int:
         print(
             f"{_common.YELLOW}WARN:{_common.RESET} secrets is a broken symlink -> {raw_target} (missing: {resolved_target})"
         )
+        print(
+            f"      Clone your existing secrets repo to '{resolved_target}', or create a new empty directory now."
+        )
         if _common.prompt_confirm(
-            f"Create target directory '{resolved_target}' now?", default=True
+            f"Create empty target directory '{resolved_target}' now?", default=True
         ):
             resolved_target.mkdir(parents=True, exist_ok=True)
             print(f"==> Created {resolved_target}")
@@ -820,7 +897,7 @@ def cmd_init(_args: argparse.Namespace) -> int:
         print("  1) Committed secrets/ folder in this repo (best for private repos)")
         print("  2) Symlink secrets -> external private repo/folder")
         print("  3) Git submodule at secrets/")
-        print("  4) Skip for now")
+        print("  4) Skip (no secrets needed)")
         choice = _common.prompt_read("Choose secrets strategy [1-4]", "1")
         if choice == "1":
             _common.SECRETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -839,6 +916,8 @@ def cmd_init(_args: argparse.Namespace) -> int:
                 print(
                     f"==> Linked secrets -> {target_dir} and added /secrets to .gitignore."
                 )
+            else:
+                print("    No path entered; skipping secrets setup.")
         elif choice == "3":
             sub_url = _common.prompt_read("Private secrets git repository URL")
             if sub_url:
@@ -847,56 +926,74 @@ def cmd_init(_args: argparse.Namespace) -> int:
                     cwd=_common.REPO_DIR,
                 )
                 print("==> Added private secrets submodule at secrets/.")
+            else:
+                print("    No URL entered; skipping secrets setup.")
         else:
             print("    Skipping secrets setup.")
 
     if _common.SECRETS_DIR.is_dir():
+        scaffold_env_file()
         setup_sops_and_age()
 
     print("\n==> Backup strategy")
-    if not _common.find_binary("restic") and _common.prompt_confirm(
-        "restic is not installed. Install restic now?", default=True
+    if _common.has_configured_backup_repos():
+        print("    Backup repository config already present in backups/repo/.")
+    elif _common.prompt_confirm(
+        "Set up automated database backups (Postgres/Valkey via restic)?",
+        default=False,
     ):
-        install_tools(["restic"])
-
-    if not _common.has_configured_backup_repos():
+        scaffold_backups_example()
+        if not _common.find_binary("restic") and _common.prompt_confirm(
+            "restic is not installed. Install restic now?", default=True
+        ):
+            install_tools(["restic"])
         if _common.prompt_confirm(
             "Set up a local restic backup repo (backups/repo/local.env.local, gitignored)?",
             default=True,
         ):
             setup_local_backup_repo()
+        print(
+            "    Tip: For remote backups, copy backups/repo/repo.env.example to "
+            "backups/repo/remote.env and run: quadlets secrets add backups/repo/remote.env"
+        )
     else:
-        print("    Backup repository config already present in backups/repo/.")
-    print(
-        "    Tip: For remote backups, copy backups/repo/repo.env.example to "
-        "backups/repo/remote.env and run: quadlets secrets add backups/repo/remote.env"
-    )
+        print("    Skipping backup setup.")
 
     ran_setup = False
+    pending: list[str] = []
     if shutil.which("systemctl") and shutil.which("podman"):
         print("\n==> Host setup")
         if _common.prompt_confirm(
             "Run host setup now (link CLI, units, completion, timers)?", default=True
         ):
-            cmd_setup_all(
+            result = run_setup_all(
                 argparse.Namespace(start=False, no_tools=True, force=False, yes=True)
             )
-            ran_setup = True
+            if result is not None:
+                pending = result
+                ran_setup = True
 
     print("\n==> Initialization complete!")
+    if pending:
+        print(f"{_common.YELLOW}Pending actions:{_common.RESET}")
+        for note in pending:
+            print(f"  - {note}")
     print("Next steps:")
     step = 1
     if not ran_setup:
         print(f"  {step}. Wire up this host with: ./manager/bin/quadlets setup all")
         step += 1
-    print(
-        f"  {step}. Edit .env (set SECRET_CONFIGURED=1 or remove that line) and sync + encrypt:"
-    )
-    print(
-        "       quadlets secrets edit      # opens .env, syncs to Podman, and encrypts"
-    )
-    print("     (or manually: quadlets secrets sync && quadlets secrets add .env)")
-    step += 1
+        if env_has_placeholder_sentinel():
+            print(
+                f"  {step}. Edit .env (set SECRET_CONFIGURED=1 or remove that line) and sync + encrypt:"
+            )
+            print(
+                "       quadlets secrets edit      # opens .env, syncs to Podman, and encrypts"
+            )
+            print(
+                "     (or manually: quadlets secrets sync && quadlets secrets add .env)"
+            )
+            step += 1
     print(
         f"  {step}. Add your Quadlet units under units/ and validate with: quadlets dryrun --errors"
     )

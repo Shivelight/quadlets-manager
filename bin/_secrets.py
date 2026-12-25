@@ -17,9 +17,6 @@ from pathlib import Path
 
 import _common
 
-EXPOSED_SECRET_RE = re.compile(r"secret|token|key|pass|cert|\.pem|\.env", re.IGNORECASE)
-EXPOSED_EXCLUDE_RE = re.compile(r"^secrets/|\.example$")
-
 
 @dataclasses.dataclass(frozen=True)
 class AuditFinding:
@@ -184,7 +181,7 @@ def append_to_gitignore_secrets(rel: Path) -> None:
 def sync_env_to_podman(*, list_secrets: bool = True) -> None:
     if not _common.ENV_FILE.is_file():
         raise _common.CLIError(
-            ".env file not found. Run 'quadlets setup all' to create it, "
+            ".env file not found. Run 'quadlets init' to create it, "
             "or 'quadlets secrets decrypt' to restore it from secrets/."
         )
 
@@ -226,8 +223,12 @@ def sync_env_to_podman(*, list_secrets: bool = True) -> None:
         print("Podman secrets synced successfully.")
 
 
-def restore_missing_secrets() -> None:
-    """Restore missing plaintext files from secrets/ during host setup."""
+def restore_missing_secrets() -> bool:
+    """Restore missing plaintext files from secrets/ during host setup.
+
+    Returns True when restoration ran (or nothing needed decrypting), False if
+    sops or the age private key is missing so decryption had to be skipped.
+    """
     sops_bin = _common.find_binary("sops")
     keys_file = _common.age_keys_file()
     if not (sops_bin and keys_file.is_file()):
@@ -237,9 +238,10 @@ def restore_missing_secrets() -> None:
         if not sops_bin:
             print("      Install tools automatically: quadlets setup tools")
         print("      Then restore secrets:        quadlets secrets decrypt")
-        return
+        return False
 
     print("==> Restoring missing secrets from secrets/ (SOPS + age)...")
+    ok = True
     for enc_file in tracked_secret_files():
         rel = enc_file.relative_to(_common.SECRETS_DIR)
         dest = _common.REPO_DIR / rel
@@ -249,10 +251,12 @@ def restore_missing_secrets() -> None:
         decrypted = sops_decrypt_bytes(str(sops_bin), enc_file)
         if decrypted is None:
             print(f"  {_common.YELLOW}[SKIP]{_common.RESET} {rel} (cannot decrypt)")
+            ok = False
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(decrypted)
         print(f"  Restored: {rel}")
+    return ok
 
 
 def cmd_secrets_sync(_args: argparse.Namespace) -> int:
@@ -520,21 +524,6 @@ def audit_secrets(sops_bin: str) -> list[AuditFinding]:
         for lfile in sorted(set(all_secrets) & git_tracked):
             findings.append(AuditFinding("TRACKED SECRET", lfile))
 
-        untracked = _common.run(
-            ["git", "ls-files", "--others", "--exclude-standard"],
-            cwd=_common.REPO_DIR,
-            capture=True,
-        )
-        for line in (
-            (untracked.stdout or b"").decode("utf-8", errors="replace").splitlines()
-        ):
-            if (
-                line
-                and EXPOSED_SECRET_RE.search(line)
-                and not EXPOSED_EXCLUDE_RE.search(line)
-            ):
-                findings.append(AuditFinding("EXPOSED", line))
-
     return findings
 
 
@@ -603,14 +592,6 @@ def cmd_secrets_audit(_args: argparse.Namespace) -> int:
         for f in leaked:
             print(
                 f"  {_common.RED}[TRACKED SECRET]{_common.RESET} {f.path}  <-- Run: git rm --cached {f.path}"
-            )
-
-    exposed = [f for f in findings if f.kind == "EXPOSED"]
-    if exposed:
-        print("\nUntracked potential secrets (NOT in .gitignore!):")
-        for f in exposed:
-            print(
-                f"  {_common.RED}[EXPOSED]{_common.RESET}     {f.path}  <-- Add to .gitignore before committing!"
             )
     return 0
 

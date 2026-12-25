@@ -44,6 +44,25 @@ def is_unit_enabled(unit: str) -> bool:
     return res.returncode == 0
 
 
+def is_unit_active(unit: str) -> bool:
+    res = _common.run(
+        ["systemctl", "--user", "is-active", unit], capture=True, check=False
+    )
+    return res.returncode == 0
+
+
+def check_timer(unit: str, hint: str) -> CheckResult:
+    enabled = is_unit_enabled(unit)
+    active = is_unit_active(unit)
+    if enabled and active:
+        return CheckResult("OK", unit, "enabled and active")
+    if enabled:
+        return CheckResult("WARN", unit, "enabled but inactive", hint=hint)
+    if active:
+        return CheckResult("WARN", unit, "active but disabled", hint=hint)
+    return CheckResult("WARN", unit, "disabled", hint=hint)
+
+
 def format_age(seconds: float) -> str:
     secs = max(0, int(seconds))
     if secs < 60:
@@ -162,8 +181,11 @@ def check_prerequisites() -> list[CheckResult]:
 
 
 def check_pinned_tools() -> list[CheckResult]:
+    req_tools = _common.required_tools()
+    if not req_tools:
+        return [CheckResult("OK", "pinned tools", "none required by this repo")]
     results: list[CheckResult] = []
-    for tool in _setup.ALL_TOOLS:
+    for tool in req_tools:
         pinned_str = _common.pinned_tool_version(tool)
         pinned_ver = _common.parse_semver(pinned_str)
         bin_path = _common.find_binary(tool)
@@ -309,17 +331,12 @@ def check_symlinks_and_systemd() -> list[CheckResult]:
         )
 
     # podman-auto-update.timer
-    if is_unit_enabled("podman-auto-update.timer"):
-        results.append(CheckResult("OK", "podman-auto-update.timer", "enabled"))
-    else:
-        results.append(
-            CheckResult(
-                "WARN",
-                "podman-auto-update.timer",
-                "disabled",
-                hint="systemctl --user enable --now podman-auto-update.timer",
-            )
+    results.append(
+        check_timer(
+            "podman-auto-update.timer",
+            "systemctl --user enable --now podman-auto-update.timer",
         )
+    )
 
     # Quadlet syntax validation via dryrun
     try:
@@ -375,6 +392,10 @@ def check_repo_and_secrets() -> list[CheckResult]:
         )
 
     # secrets/ strategy
+    if not _common.repo_uses_secrets():
+        results.append(CheckResult("OK", "secrets", "not used by this repo"))
+        return results
+
     sec_dir = _common.SECRETS_DIR
     if sec_dir.is_symlink() and not sec_dir.is_dir():
         results.append(
@@ -462,8 +483,7 @@ def check_repo_and_secrets() -> list[CheckResult]:
         critical = [
             f
             for f in findings
-            if f.kind
-            in {"TRACKED SECRET", "EXPOSED", "UNENCRYPTABLE", "BROKEN SYMLINK"}
+            if f.kind in {"TRACKED SECRET", "UNENCRYPTABLE", "BROKEN SYMLINK"}
         ]
         warnings = [
             f
@@ -511,13 +531,15 @@ def check_repo_and_secrets() -> list[CheckResult]:
 
 def check_backups() -> list[CheckResult]:
     results: list[CheckResult] = []
+    if not _common.repo_uses_backups():
+        return [CheckResult("OK", "backups", "not used (no backup targets)")]
     if not _common.has_configured_backup_repos():
         results.append(
             CheckResult(
                 "WARN",
                 "backup repos",
                 "none configured in backups/repo/",
-                hint="Copy backups/repo/repo.env.example or run: quadlets setup all",
+                hint="quadlets init (or quadlets setup all)",
             )
         )
         return results
@@ -562,17 +584,7 @@ def check_backups() -> list[CheckResult]:
             results.append(CheckResult("OK", svc, "up to date"))
 
     for timer in ("quadlets-backup.timer", "quadlets-backup-verify.timer"):
-        if is_unit_enabled(timer):
-            results.append(CheckResult("OK", timer, "enabled"))
-        else:
-            results.append(
-                CheckResult(
-                    "WARN",
-                    timer,
-                    "disabled",
-                    hint="quadlets backup schedule",
-                )
-            )
+        results.append(check_timer(timer, "quadlets backup schedule"))
 
     # Backup last run status and freshness
     res = _common.run(

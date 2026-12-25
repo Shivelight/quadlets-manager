@@ -592,19 +592,28 @@ class TestSetupToolsAndLinks(unittest.TestCase):
         m_tools.assert_not_called()
         m_link.assert_not_called()
 
-        # --yes installs tools by default; --no-tools skips them
+        # --yes installs only required tools; --no-tools skips them
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
+            (repo / "secrets").mkdir()
+            (repo / "backups" / "repo").mkdir(parents=True)
+            (repo / "backups" / "repo" / "local.env.local").write_text(
+                "RESTIC_REPOSITORY=/srv/r\n", encoding="utf-8"
+            )
             for no_tools, expect_called in ((False, True), (True, False)):
                 yes_args = argparse.Namespace(
                     start=False, no_tools=no_tools, force=False, yes=True
                 )
                 with (
                     mock.patch.object(_common, "REPO_DIR", repo),
+                    mock.patch.object(_common, "UNITS_DIR", repo / "units"),
                     mock.patch.object(_common, "SECRETS_DIR", repo / "secrets"),
                     mock.patch.object(_common, "ENV_FILE", repo / ".env"),
                     mock.patch.object(
                         _common, "BACKUPS_REPO_DIR", repo / "backups" / "repo"
+                    ),
+                    mock.patch.object(
+                        _common, "BACKUPS_TARGETS_DIR", repo / "backups" / "targets.d"
                     ),
                     mock.patch.object(
                         _setup.shutil, "which", return_value="/usr/bin/x"
@@ -614,6 +623,10 @@ class TestSetupToolsAndLinks(unittest.TestCase):
                     mock.patch.object(_setup, "check_and_enable_linger"),
                     mock.patch.object(_setup, "link_quadlets"),
                     mock.patch.object(_setup, "install_completion"),
+                    mock.patch.object(
+                        _setup._secrets, "restore_missing_secrets", return_value=True
+                    ),
+                    mock.patch.object(_setup._backup, "main", return_value=0),
                     mock.patch.object(_setup.sys.stdin, "isatty", return_value=False),
                     mock.patch.object(
                         _common,
@@ -625,14 +638,21 @@ class TestSetupToolsAndLinks(unittest.TestCase):
                     rc = _setup.cmd_setup_all(yes_args)
                 self.assertEqual(rc, 0)
                 if expect_called:
-                    m_tools.assert_called_once_with(_setup.ALL_TOOLS, force=False)
+                    m_tools.assert_called_once_with(
+                        ["age", "sops", "restic"], force=False
+                    )
                 else:
                     m_tools.assert_not_called()
 
-        # SECRET_CONFIGURED=0 warns and skips Podman secret sync instead of aborting setup
+        # SECRET_CONFIGURED=0 warns and skips Podman secret sync; without --start,
+        # backup timers use --no-start and both appear in Pending actions.
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             (repo / ".env").write_text("SECRET_CONFIGURED=0\n", encoding="utf-8")
+            (repo / "backups" / "repo").mkdir(parents=True)
+            (repo / "backups" / "repo" / "local.env.local").write_text(
+                "RESTIC_REPOSITORY=/srv/r\n", encoding="utf-8"
+            )
             buf_warn = io.StringIO()
             with (
                 mock.patch.object(_common, "REPO_DIR", repo),
@@ -641,17 +661,26 @@ class TestSetupToolsAndLinks(unittest.TestCase):
                 mock.patch.object(
                     _common, "BACKUPS_REPO_DIR", repo / "backups" / "repo"
                 ),
+                mock.patch.object(
+                    _common, "find_binary", return_value=Path("/usr/bin/restic")
+                ),
                 mock.patch.object(_setup.shutil, "which", return_value="/usr/bin/x"),
                 mock.patch.object(_setup, "print_setup_plan"),
                 mock.patch.object(_setup, "check_and_enable_linger"),
                 mock.patch.object(_setup, "link_quadlets") as m_link2,
                 mock.patch.object(_setup, "install_completion"),
                 mock.patch.object(_setup._secrets, "sync_env_to_podman") as m_sync,
+                mock.patch.object(_setup._backup, "main", return_value=0) as m_bkp,
                 mock.patch.object(_setup.sys.stdin, "isatty", return_value=False),
                 mock.patch.object(
                     _common,
                     "run",
-                    return_value=subprocess.CompletedProcess([], 0, b"", b""),
+                    side_effect=lambda cmd, **_kw: subprocess.CompletedProcess(
+                        cmd,
+                        3 if "is-active" in cmd else 0,
+                        b"",
+                        b"",
+                    ),
                 ),
                 redirect_stdout(buf_warn),
             ):
@@ -663,7 +692,75 @@ class TestSetupToolsAndLinks(unittest.TestCase):
             self.assertEqual(rc, 0)
             m_sync.assert_not_called()
             m_link2.assert_called_once()
-            self.assertIn("Skipping Podman secret sync", buf_warn.getvalue())
+            m_bkp.assert_called_once_with(["schedule", "--no-start"])
+            out_warn = buf_warn.getvalue()
+            self.assertIn("Pending actions:", out_warn)
+            self.assertIn("SECRET_CONFIGURED=0", out_warn)
+            self.assertIn("quadlets backup schedule", out_warn)
+
+            # When backup timer is already active, do not emit the unstarted-timer note
+            buf_active = io.StringIO()
+            with (
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "SECRETS_DIR", repo / "secrets"),
+                mock.patch.object(_common, "ENV_FILE", repo / ".env"),
+                mock.patch.object(
+                    _common, "BACKUPS_REPO_DIR", repo / "backups" / "repo"
+                ),
+                mock.patch.object(
+                    _common, "find_binary", return_value=Path("/usr/bin/restic")
+                ),
+                mock.patch.object(_setup.shutil, "which", return_value="/usr/bin/x"),
+                mock.patch.object(_setup, "print_setup_plan"),
+                mock.patch.object(_setup, "check_and_enable_linger"),
+                mock.patch.object(_setup, "link_quadlets"),
+                mock.patch.object(_setup, "install_completion"),
+                mock.patch.object(_setup._backup, "main", return_value=0),
+                mock.patch.object(_setup.sys.stdin, "isatty", return_value=False),
+                mock.patch.object(
+                    _common,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, b"active\n", b""),
+                ),
+                redirect_stdout(buf_active),
+            ):
+                _setup.cmd_setup_all(
+                    argparse.Namespace(
+                        start=False, no_tools=True, force=False, yes=True
+                    )
+                )
+            self.assertNotIn("quadlets backup schedule", buf_active.getvalue())
+
+            # With --start, backup timers are started immediately (no --no-start)
+            with (
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "SECRETS_DIR", repo / "secrets"),
+                mock.patch.object(_common, "ENV_FILE", repo / ".env"),
+                mock.patch.object(
+                    _common, "BACKUPS_REPO_DIR", repo / "backups" / "repo"
+                ),
+                mock.patch.object(
+                    _common, "find_binary", return_value=Path("/usr/bin/restic")
+                ),
+                mock.patch.object(_setup.shutil, "which", return_value="/usr/bin/x"),
+                mock.patch.object(_setup, "print_setup_plan"),
+                mock.patch.object(_setup, "check_and_enable_linger"),
+                mock.patch.object(_setup, "link_quadlets"),
+                mock.patch.object(_setup, "install_completion"),
+                mock.patch.object(_setup._backup, "main", return_value=0) as m_bkp2,
+                mock.patch.object(_setup.sys.stdin, "isatty", return_value=False),
+                mock.patch.object(
+                    _common,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, b"", b""),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc2 = _setup.cmd_setup_all(
+                    argparse.Namespace(start=True, no_tools=True, force=False, yes=True)
+                )
+            self.assertEqual(rc2, 0)
+            m_bkp2.assert_called_once_with(["schedule"])
 
     def test_init_creates_env_and_repairs_broken_secrets_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -692,7 +789,11 @@ class TestSetupToolsAndLinks(unittest.TestCase):
                 ),
                 mock.patch.object(_setup.shutil, "which", return_value="/usr/bin/x"),
                 mock.patch.object(_setup, "setup_sops_and_age") as m_sops,
-                mock.patch.object(_setup, "cmd_setup_all", return_value=0) as m_setup,
+                mock.patch.object(
+                    _setup,
+                    "run_setup_all",
+                    return_value=["Backup timers are enabled but not started yet."],
+                ) as m_setup,
                 redirect_stdout(buf),
             ):
                 rc = _setup.cmd_init(argparse.Namespace())
@@ -704,9 +805,51 @@ class TestSetupToolsAndLinks(unittest.TestCase):
                 "SECRET_CONFIGURED=0", (repo / ".env").read_text(encoding="utf-8")
             )
             self.assertIn("broken symlink", buf.getvalue())
+            self.assertIn("Pending actions:", buf.getvalue())
+            self.assertIn("Backup timers are enabled", buf.getvalue())
             self.assertTrue(missing_target.is_dir())
             m_sops.assert_called_once()
             m_setup.assert_called_once()
+
+    def test_init_minimalist_skips_env_and_backups_and_detects_features(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            with (
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "UNITS_DIR", repo / "units"),
+                mock.patch.object(_common, "SECRETS_DIR", repo / "secrets"),
+                mock.patch.object(_common, "GITIGNORE_FILE", repo / ".gitignore"),
+                mock.patch.object(_common, "ENV_FILE", repo / ".env"),
+                mock.patch.object(
+                    _common, "BACKUPS_REPO_DIR", repo / "backups" / "repo"
+                ),
+                mock.patch.object(
+                    _common, "BACKUPS_TARGETS_DIR", repo / "backups" / "targets.d"
+                ),
+                mock.patch.object(_common, "is_git_repo", return_value=True),
+                mock.patch.object(_common, "prompt_read", return_value="4"),
+                mock.patch.object(
+                    _common, "prompt_confirm", side_effect=[False, False]
+                ),
+                mock.patch.object(_setup.shutil, "which", return_value="/usr/bin/x"),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = _setup.cmd_init(argparse.Namespace())
+                self.assertEqual(rc, 0)
+                self.assertFalse((repo / ".env").exists())
+                self.assertFalse((repo / "backups" / "repo").exists())
+                self.assertFalse(_common.repo_uses_secrets())
+                self.assertFalse(_common.repo_uses_backups())
+                self.assertEqual(_common.required_tools(), [])
+
+                # Adding a unit with Secret= and backup.engine= activates detection
+                (repo / "units" / "db.container").write_text(
+                    "[Container]\nSecret=PG_PASS,type=env\nLabel=backup.engine=postgres\n",
+                    encoding="utf-8",
+                )
+                self.assertTrue(_common.repo_uses_secrets())
+                self.assertTrue(_common.repo_uses_backups())
+                self.assertEqual(_common.required_tools(), ["age", "sops", "restic"])
 
 
 class TestCliParser(unittest.TestCase):
@@ -920,6 +1063,49 @@ class TestCliParser(unittest.TestCase):
             out_all = buf_all.getvalue()
             self.assertIn("Unmanaged Quadlet Services", out_all)
             self.assertIn("ws-app.service", out_all)
+
+    def test_unconfigured_secrets_and_backup_subcommands_warn_or_error(self) -> None:
+        # Read-only backup inspection warns & exits 0; action errors; --disable & --help pass through
+        buf_warn = io.StringIO()
+        with (
+            mock.patch.object(_common, "repo_uses_backups", return_value=False),
+            redirect_stdout(buf_warn),
+        ):
+            self.assertEqual(quadlets_cli.guard_backup_configured(["repos"]), 0)
+            self.assertEqual(quadlets_cli.guard_backup_configured(["targets"]), 0)
+            self.assertIsNone(
+                quadlets_cli.guard_backup_configured(["schedule", "--disable"])
+            )
+            self.assertIsNone(quadlets_cli.guard_backup_configured(["--help"]))
+        self.assertIn("quadlets init", buf_warn.getvalue())
+
+        with (
+            mock.patch.object(_common, "repo_uses_backups", return_value=False),
+            self.assertRaises(_common.CLIError) as ctx,
+        ):
+            quadlets_cli.guard_backup_configured(["run"])
+        self.assertIn("quadlets init", str(ctx.exception))
+
+        # Secrets: audit warns & returns 0; sync errors cleanly
+        buf_sec = io.StringIO()
+        with (
+            mock.patch.object(_common, "repo_uses_secrets", return_value=False),
+            mock.patch.object(sys, "argv", ["quadlets", "secrets", "audit"]),
+            redirect_stdout(buf_sec),
+        ):
+            rc_audit = quadlets_cli.main()
+        self.assertEqual(rc_audit, 0)
+        self.assertIn("quadlets init", buf_sec.getvalue())
+
+        err_sec = io.StringIO()
+        with (
+            mock.patch.object(_common, "repo_uses_secrets", return_value=False),
+            mock.patch.object(sys, "argv", ["quadlets", "secrets", "sync"]),
+            redirect_stderr(err_sec),
+        ):
+            rc_sync = quadlets_cli.main()
+        self.assertEqual(rc_sync, 1)
+        self.assertIn("quadlets init", err_sec.getvalue())
 
 
 if __name__ == "__main__":

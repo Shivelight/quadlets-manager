@@ -353,15 +353,21 @@ def cmd_exec(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        f"{_common.BLUE_BOLD}repository:{_common.RESET} {_common.REPO_DIR}"
+        if sys.stdout.isatty()
+        else f"repository: {_common.REPO_DIR}"
+    )
     parser = argparse.ArgumentParser(
         prog="quadlets",
         description="Rootless Podman Quadlets management (services, sops secrets, and database backups).",
+        epilog=epilog,
     )
     parser.add_argument(
         "--version",
         "-V",
         action="version",
-        version=f"quadlets {_common.get_local_version()}",
+        version=f"quadlets-manager {_common.get_local_version()} ({_common.REPO_DIR})",
     )
     sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
 
@@ -609,12 +615,42 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def guard_backup_configured(backup_argv: list[str]) -> int | None:
+    """Guard backup/restore commands when backups are not configured in the repo.
+
+    Returns an exit code (0) if handled with a warning, None to proceed normally,
+    or raises CLIError for action commands.
+    """
+    if not backup_argv or any(arg in {"-h", "--help"} for arg in backup_argv):
+        return None
+    subcmd = backup_argv[0]
+    if subcmd == "schedule" and "--disable" in backup_argv[1:]:
+        return None
+    if _common.repo_uses_backups():
+        return None
+    msg = (
+        "Backups are not configured in this repository "
+        "(no backup repos or backup.engine targets). "
+        "Run 'quadlets init' to set up backups."
+    )
+    if subcmd in {"repos", "targets"}:
+        print(f"{_common.YELLOW}WARN:{_common.RESET} {msg}")
+        return 0
+    raise _common.CLIError(msg)
+
+
 def main() -> int:
     raw_argv = list(sys.argv[1:])
     try:
         if raw_argv and raw_argv[0] == "backup":
+            guarded = guard_backup_configured(raw_argv[1:])
+            if guarded is not None:
+                return guarded
             return _backup.main(raw_argv[1:])
         if raw_argv and raw_argv[0] == "restore":
+            guarded = guard_backup_configured(["restore", *raw_argv[1:]])
+            if guarded is not None:
+                return guarded
             return _backup.main(["restore", *raw_argv[1:]])
 
         parser = build_parser()
@@ -628,6 +664,15 @@ def main() -> int:
 
         args = parser.parse_args(raw_argv)
         if args.command == "secrets":
+            if not _common.repo_uses_secrets():
+                msg = (
+                    "Secrets are not configured in this repository. "
+                    "Run 'quadlets init' to set up secrets/ and .env."
+                )
+                if args.secrets_command == "audit":
+                    print(f"{_common.YELLOW}WARN:{_common.RESET} {msg}")
+                    return 0
+                raise _common.CLIError(msg)
             sec_handlers = {
                 "sync": _secrets.cmd_secrets_sync,
                 "encrypt": _secrets.cmd_secrets_encrypt,
