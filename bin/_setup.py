@@ -394,7 +394,7 @@ _quadlets_complete() {{
             fi
             ;;
         self-update)
-            COMPREPLY=( $(compgen -W "--version --force --commit" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--version --force --commit -y --yes" -- "$cur") )
             ;;
     esac
 }}
@@ -429,9 +429,20 @@ def setup_local_backup_repo() -> None:
 
 
 def ensure_gitignore_entry(entry: str) -> None:
+    """Ensure `entry` is in .gitignore outside the `# Secrets` section."""
     gi = _common.GITIGNORE_FILE
-    if gi.is_file() and entry in gi.read_text(encoding="utf-8").splitlines():
+    if not gi.is_file():
+        gi.write_text(f"{entry}\n", encoding="utf-8")
         return
+    lines = gi.read_text(encoding="utf-8").splitlines()
+    if entry in lines:
+        return
+    for idx, line in enumerate(lines):
+        if line.strip().lower().startswith("# secrets"):
+            lines.insert(idx, entry)
+            lines.insert(idx + 1, "")
+            gi.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return
     with gi.open("a", encoding="utf-8") as fh:
         fh.write(f"{entry}\n")
 

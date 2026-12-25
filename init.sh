@@ -9,7 +9,7 @@ set -euo pipefail
 
 MANAGER_REPO_SLUG="Shivelight/quadlets-manager"
 RELEASES_BASE_URL="https://github.com/${MANAGER_REPO_SLUG}/releases/download"
-MANAGER_VERSION="0.5.0"
+MANAGER_VERSION="0.5.1"
 REPO_DIR="$PWD"
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"

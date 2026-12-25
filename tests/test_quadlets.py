@@ -161,6 +161,37 @@ class TestSecretsSymlinkAndAudit(unittest.TestCase):
             self.assertIn("[TRACKED SECRET]", out)
             self.assertIn("git rm --cached .env", out)
 
+    def test_symlinked_secrets_in_gitignore_not_flagged_as_missing_plaintext(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "public-repo"
+            priv = root / "private-secrets"
+            _init_git_repo(repo)
+            priv.mkdir()
+            (repo / ".gitignore").write_text(
+                "# Secrets\n/.env\n/secrets\n", encoding="utf-8"
+            )
+            (repo / "secrets").symlink_to(priv)
+
+            with (
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "SECRETS_DIR", repo / "secrets"),
+                mock.patch.object(_common, "GITIGNORE_FILE", repo / ".gitignore"),
+            ):
+                found = _secrets.discover_secret_section_files()
+            self.assertNotIn("secrets", found)
+
+            # ensure_gitignore_entry inserts /secrets before # Secrets
+            (repo / ".gitignore").write_text(
+                "# Local Overrides\n*.local\n\n# Secrets\n/.env\n", encoding="utf-8"
+            )
+            with mock.patch.object(_common, "GITIGNORE_FILE", repo / ".gitignore"):
+                _setup.ensure_gitignore_entry("/secrets")
+            gi_text = (repo / ".gitignore").read_text(encoding="utf-8")
+            self.assertLess(gi_text.index("/secrets"), gi_text.index("# Secrets"))
+
     def test_secrets_diff_shows_unified_diff_and_matches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -333,7 +364,9 @@ class TestVersioningAndSelfUpdate(unittest.TestCase):
 
             # Dirty manager/ should be blocked without --force
             (mgr / "README.md").write_text("dirty\n", encoding="utf-8")
-            args_dirty = argparse.Namespace(version="0.2.0", force=False, commit=False)
+            args_dirty = argparse.Namespace(
+                version="0.2.0", force=False, commit=False, yes=True
+            )
             with (
                 mock.patch.object(_common, "REPO_DIR", repo),
                 mock.patch.object(_common, "MANAGER_DIR", mgr),
@@ -345,18 +378,31 @@ class TestVersioningAndSelfUpdate(unittest.TestCase):
 
             # Clean tree + verified release tarball updates manager/ and removes stale files
             _git(repo, "checkout", "--", "manager/README.md")
+            changelog_md = (
+                "# Changelog\n\n"
+                "## [0.2.0] - 2026-12-21\n\n"
+                "- Added new feature\n\n"
+                "## [0.1.0] - 2026-12-19\n\n"
+                "- Initial release\n"
+            )
             _, releases_uri = _build_release_dir(
                 root,
                 "0.2.0",
                 {
                     "README.md": "new v0.2.0\n",
+                    "CHANGELOG.md": changelog_md,
                     "bin/quadlets": "#!/usr/bin/env python3\n",
                     "bin/_common.py": "# internal\n",
                 },
             )
             fake_bin = root / "local-bin"
             fake_data = root / "local-share"
-            args_ok = argparse.Namespace(version="v0.2.0", force=False, commit=True)
+
+            # Declining confirmation prints changelog and leaves manager/ untouched
+            buf_abort = io.StringIO()
+            args_prompt = argparse.Namespace(
+                version="v0.2.0", force=False, commit=False, yes=False
+            )
             with (
                 mock.patch.dict(
                     os.environ,
@@ -371,11 +417,43 @@ class TestVersioningAndSelfUpdate(unittest.TestCase):
                 mock.patch.object(_common, "MANAGER_DIR", mgr),
                 mock.patch.object(_common, "BIN_DIR", mgr / "bin"),
                 mock.patch.object(_common, "VERSION_FILE", mgr / "VERSION"),
-                redirect_stdout(io.StringIO()),
+                mock.patch.object(_update.sys.stdin, "isatty", return_value=True),
+                mock.patch.object(_common, "prompt_confirm", return_value=False),
+                redirect_stdout(buf_abort),
+            ):
+                rc_abort = _update.cmd_self_update(args_prompt)
+            self.assertEqual(rc_abort, 0)
+            self.assertIn("Added new feature", buf_abort.getvalue())
+            self.assertNotIn("Initial release", buf_abort.getvalue())
+            self.assertIn("Aborted.", buf_abort.getvalue())
+            self.assertEqual(
+                (mgr / "VERSION").read_text(encoding="utf-8").strip(), "0.1.0"
+            )
+
+            args_ok = argparse.Namespace(
+                version="v0.2.0", force=False, commit=True, yes=True
+            )
+            buf_ok = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "XDG_CACHE_HOME": str(root / "cache"),
+                        "XDG_DATA_HOME": str(fake_data),
+                        "QUADLETS_BIN_DIR": str(fake_bin),
+                    },
+                ),
+                mock.patch.object(_common, "RELEASES_BASE_URL", releases_uri),
+                mock.patch.object(_common, "REPO_DIR", repo),
+                mock.patch.object(_common, "MANAGER_DIR", mgr),
+                mock.patch.object(_common, "BIN_DIR", mgr / "bin"),
+                mock.patch.object(_common, "VERSION_FILE", mgr / "VERSION"),
+                redirect_stdout(buf_ok),
             ):
                 rc = _update.cmd_self_update(args_ok)
 
             self.assertEqual(rc, 0)
+            self.assertIn("Added new feature", buf_ok.getvalue())
             self.assertEqual(
                 (mgr / "VERSION").read_text(encoding="utf-8").strip(), "0.2.0"
             )

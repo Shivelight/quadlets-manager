@@ -153,7 +153,11 @@ def discover_secret_section_files() -> list[str]:
         gitignore_section_patterns("secrets", until_eof=True)
     )
     local_files = git_ignored_by_patterns(gitignore_section_patterns("local"))
-    return sorted(secret_files - local_files)
+    return sorted(
+        p
+        for p in (secret_files - local_files)
+        if p != "secrets" and not p.startswith("secrets/")
+    )
 
 
 def append_to_gitignore_secrets(rel: Path) -> None:

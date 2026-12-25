@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-25
+
+- Show changelog entries between the current and target versions during `quadlets self-update`, ask for confirmation before updating (skip with `-y`/`--yes`), and offer to commit the update afterward.
+- Fix `secrets audit` falsely reporting `[MISSING PLAINTEXT] secrets` when `secrets` is a symlink listed in `.gitignore`, and insert `/secrets` before `# Secrets` during `quadlets init`.
+
 ## [0.5.0] - 2026-12-25
 
 - Start backup timers immediately when `quadlets setup all --start` is passed, and list pending actions (unconfigured `.env`, inactive backup timers, missing `age` key, `PATH`) at the end of `quadlets setup all` and `quadlets init`.

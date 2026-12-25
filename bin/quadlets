@@ -611,6 +611,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Automatically commit the updated manager/ directory.",
     )
+    p_su.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip confirmation prompt (required when non-interactive).",
+    )
 
     return parser
 

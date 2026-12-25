@@ -149,6 +149,41 @@ def maybe_check_for_updates() -> None:
         )
 
 
+def extract_changelog_between(changelog_text: str, from_ver: str, to_ver: str) -> str:
+    """Return markdown sections from CHANGELOG.md covering from_ver -> to_ver."""
+    from_tuple = _common.parse_semver(from_ver)
+    to_tuple = _common.parse_semver(to_ver)
+    if not to_tuple:
+        return ""
+
+    sections: list[tuple[tuple[int, int, int], str]] = []
+    current_ver: tuple[int, int, int] | None = None
+    current_lines: list[str] = []
+    heading_re = re.compile(r"^##\s+\[?v?(\d+\.\d+\.\d+)\]?(?:\s|$)")
+
+    for line in changelog_text.splitlines():
+        if line.startswith("## "):
+            if current_ver is not None:
+                sections.append((current_ver, "\n".join(current_lines).strip()))
+            m = heading_re.match(line)
+            if m:
+                current_ver = _common.parse_semver(m.group(1))
+                current_lines = [line]
+            else:
+                current_ver = None
+                current_lines = []
+        elif current_ver is not None:
+            current_lines.append(line)
+    if current_ver is not None:
+        sections.append((current_ver, "\n".join(current_lines).strip()))
+
+    if from_tuple and to_tuple > from_tuple:
+        selected = [body for ver, body in sections if from_tuple < ver <= to_tuple]
+    else:
+        selected = [body for ver, body in sections if ver == to_tuple]
+    return "\n\n".join(s for s in selected if s)
+
+
 def cmd_self_update(args: argparse.Namespace) -> int:
     if (_common.MANAGER_DIR / "release.sh").is_file() and not args.force:
         raise _common.CLIError(
@@ -192,6 +227,31 @@ def cmd_self_update(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory() as tmp_str:
         stage_dir = Path(tmp_str) / "extracted"
         download_and_extract_release(target_ver, stage_dir)
+
+        changelog_file = stage_dir / "CHANGELOG.md"
+        if changelog_file.is_file():
+            notes = extract_changelog_between(
+                changelog_file.read_text(encoding="utf-8", errors="replace"),
+                local_ver,
+                target_ver,
+            )
+            if notes:
+                print(f"\n==> Changelog (v{local_ver} -> v{target_ver}):")
+                print(notes)
+                print()
+
+        if not args.yes:
+            if not sys.stdin.isatty():
+                raise _common.CLIError(
+                    "Non-interactive session detected. Pass -y/--yes to run 'quadlets self-update' without confirmation."
+                )
+            if not _common.prompt_confirm(
+                f"Update {prefix}/ from v{local_ver} to v{target_ver}?",
+                default=True,
+            ):
+                print("Aborted.")
+                return 0
+
         replace_directory_contents(stage_dir, _common.MANAGER_DIR)
 
     _setup.link_bins()
@@ -205,11 +265,18 @@ def cmd_self_update(args: argparse.Namespace) -> int:
     }
     save_update_cache(cpath, cache)
 
-    if args.commit:
-        if not in_git_repo:
-            raise _common.CLIError(
-                f"--commit requested, but {_common.REPO_DIR} is not a git repository."
-            )
+    if args.commit and not in_git_repo:
+        raise _common.CLIError(
+            f"--commit requested, but {_common.REPO_DIR} is not a git repository."
+        )
+
+    should_commit = args.commit
+    if not should_commit and in_git_repo and not args.yes and sys.stdin.isatty():
+        should_commit = _common.prompt_confirm(
+            f"Commit updated {prefix}/ to git now?", default=False
+        )
+
+    if should_commit:
         _common.run(["git", "add", "-A", "--", prefix], cwd=_common.REPO_DIR)
         _common.run(
             ["git", "commit", "-m", f"Update quadlets-manager to v{target_ver}"],
