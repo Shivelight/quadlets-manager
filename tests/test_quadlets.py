@@ -527,7 +527,6 @@ class TestSetupToolsAndLinks(unittest.TestCase):
             src_bin.mkdir(parents=True)
             for name, mode in (
                 ("quadlets", 0o755),
-                ("restic-unshare", 0o755),
                 ("_backup.py", 0o755),
                 ("_common.py", 0o644),
                 ("helper.py", 0o755),
@@ -544,7 +543,7 @@ class TestSetupToolsAndLinks(unittest.TestCase):
                 _setup.link_bins()
 
             linked = sorted(p.name for p in dst_bin.iterdir())
-            self.assertEqual(linked, ["quadlets", "restic-unshare"])
+            self.assertEqual(linked, ["quadlets"])
             self.assertEqual(
                 (dst_bin / "quadlets").resolve(), (src_bin / "quadlets").resolve()
             )

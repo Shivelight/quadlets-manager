@@ -367,7 +367,7 @@ _quadlets_complete() {{
             ;;
         backup)
             if [[ ${{COMP_CWORD}} -eq 2 ]]; then
-                COMPREPLY=( $(compgen -W "run list verify repos targets inspect schedule restore dump cleanup" -- "$cur") )
+                COMPREPLY=( $(compgen -W "run list verify repos targets inspect export schedule restore dump cleanup" -- "$cur") )
                 return 0
             fi
             if [[ "${{COMP_WORDS[COMP_CWORD-1]}}" == "--repo" ]]; then
@@ -380,6 +380,7 @@ _quadlets_complete() {{
                 run|dump) COMPREPLY=( $(compgen -W "--repo --start-stopped" -- "$cur") ) ;;
                 list|verify) COMPREPLY=( $(compgen -W "--repo" -- "$cur") ) ;;
                 inspect) COMPREPLY=( $(compgen -W "--repo --snapshot" -- "$cur") ) ;;
+                export) COMPREPLY=( $(compgen -W "--live --repo --snapshot --target -o --output --start-stopped -f --force" -- "$cur") ) ;;
                 schedule) COMPREPLY=( $(compgen -W "--no-start --disable" -- "$cur") ) ;;
                 restore) COMPREPLY=( $(compgen -W "--repo --snapshot --target --dry-run --yes" -- "$cur") ) ;;
             esac

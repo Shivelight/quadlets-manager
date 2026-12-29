@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+- Add `quadlets backup export` to export verified dump files from a restic snapshot or live containers (`--live`) to a directory, `.tar.gz` archive, or raw `.dump`/`.rdb` file.
+- Remove `manager/bin/restic-unshare` (use `podman unshare restic` directly) so only `quadlets` is symlinked into `~/.local/bin/`.
+
 ## [0.5.1] - 2026-12-25
 
 - Show changelog entries between the current and target versions during `quadlets self-update`, ask for confirmation before updating (skip with `-y`/`--yes`), and offer to commit the update afterward.

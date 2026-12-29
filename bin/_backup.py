@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from collections.abc import Generator, Sequence
@@ -1079,7 +1080,12 @@ def warn_stopped_dependents(target_name: str, stopped: Sequence[str]) -> None:
 class DatabaseEngine(Protocol):
     def wait_ready(self, target: BackupTarget, rt: ContainerRuntime) -> None: ...
     def dump(
-        self, target: BackupTarget, staging_dir: Path, rt: ContainerRuntime
+        self,
+        target: BackupTarget,
+        staging_dir: Path,
+        rt: ContainerRuntime,
+        *,
+        only_db: str | None = None,
     ) -> dict[str, Any]: ...
     def restore(
         self,
@@ -1173,7 +1179,12 @@ class PostgresEngine:
         return [dbs[only_db]], False
 
     def dump(
-        self, target: BackupTarget, staging_dir: Path, rt: ContainerRuntime
+        self,
+        target: BackupTarget,
+        staging_dir: Path,
+        rt: ContainerRuntime,
+        *,
+        only_db: str | None = None,
     ) -> dict[str, Any]:
         rel_base = Path("targets") / target.name
         out_dir = staging_dir / rel_base
@@ -1197,12 +1208,21 @@ class PostgresEngine:
             )
         ).strip()
 
-        globals_path = out_dir / "globals.sql"
-        with globals_path.open("wb") as fh:
-            run(
-                rt.exec_cmd(target, "pg_dumpall", "-U", superuser, "--globals-only"),
-                stdout=fh,
-            )
+        globals_meta: dict[str, Any] | None = None
+        if only_db is None:
+            globals_path = out_dir / "globals.sql"
+            with globals_path.open("wb") as fh:
+                run(
+                    rt.exec_cmd(
+                        target, "pg_dumpall", "-U", superuser, "--globals-only"
+                    ),
+                    stdout=fh,
+                )
+            globals_meta = {
+                "path": str(rel_base / "globals.sql"),
+                "bytes": globals_path.stat().st_size,
+                "sha256": sha256_file(globals_path),
+            }
 
         db_query = (
             "SELECT COALESCE(json_agg(json_build_object("
@@ -1217,6 +1237,15 @@ class PostgresEngine:
             )
         ).strip()
         db_entries: list[dict[str, str]] = json.loads(raw_dbs or "[]")
+
+        if only_db is not None:
+            matched = [e for e in db_entries if e["name"] == only_db]
+            if not matched:
+                avail = ", ".join(e["name"] for e in db_entries) or "(none)"
+                raise BackupError(
+                    f"Database '{only_db}' not found in '{target.name}'. Available: {avail}"
+                )
+            db_entries = matched
 
         databases: dict[str, dict[str, Any]] = {}
         for entry in db_entries:
@@ -1236,20 +1265,18 @@ class PostgresEngine:
                 "sha256": sha256_file(dump_path),
             }
 
-        return {
+        meta: dict[str, Any] = {
             "engine": "postgres",
             "engine_version": version,
             "runner": target.runner,
             "container": target.container,
             "unit": target.unit,
             "superuser": superuser,
-            "globals": {
-                "path": str(rel_base / "globals.sql"),
-                "bytes": globals_path.stat().st_size,
-                "sha256": sha256_file(globals_path),
-            },
             "databases": databases,
         }
+        if globals_meta is not None:
+            meta["globals"] = globals_meta
+        return meta
 
     def restore(
         self,
@@ -1473,8 +1500,15 @@ class ValkeyEngine:
         return [target_meta["rdb"]], False
 
     def dump(
-        self, target: BackupTarget, staging_dir: Path, rt: ContainerRuntime
+        self,
+        target: BackupTarget,
+        staging_dir: Path,
+        rt: ContainerRuntime,
+        *,
+        only_db: str | None = None,
     ) -> dict[str, Any]:
+        if only_db is not None:
+            raise BackupError("Valkey targets do not support ':db' sub-target syntax.")
         rel_base = Path("targets") / target.name
         out_dir = staging_dir / rel_base
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1782,13 +1816,29 @@ def get_engine(engine: str) -> DatabaseEngine:
 # ---------------------------------------------------------------------------
 
 
-def do_dump(backup_dir: Path, *, start_stopped: bool = False) -> dict[str, Any]:
+def do_dump(
+    backup_dir: Path,
+    *,
+    start_stopped: bool = False,
+    target_spec: str = "all",
+    staging_dir: Path | None = None,
+) -> dict[str, Any]:
     targets = discover_targets(UNITS_DIR, TARGETS_D_DIR)
     if not targets:
         raise BackupError(
             "No database backup targets discovered "
             "(add Label=backup.engine=... to .container units or backups/targets.d/*.json)."
         )
+
+    only_db: str | None = None
+    if target_spec != "all":
+        tname, _, raw_db = target_spec.partition(":")
+        only_db = raw_db or None
+        matched = [t for t in targets if t.name == tname]
+        if not matched:
+            avail = ", ".join(t.name for t in targets)
+            raise BackupError(f"Target '{tname}' not found. Available targets: {avail}")
+        targets = matched
 
     for runner in {t.runner for t in targets}:
         get_runtime(runner).require_available()
@@ -1805,13 +1855,17 @@ def do_dump(backup_dir: Path, *, start_stopped: bool = False) -> dict[str, Any]:
                 f"(re-run with --start-stopped to temporarily start stopped DB targets)."
             )
 
-    staging_dir = get_staging_dir(backup_dir)
-    backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    backup_dir.chmod(0o700)
-    if staging_dir.exists():
-        shutil.rmtree(staging_dir)
-    staging_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    staging_dir.chmod(0o700)
+    if staging_dir is None:
+        target_staging = get_staging_dir(backup_dir)
+        backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        backup_dir.chmod(0o700)
+        if target_staging.exists():
+            shutil.rmtree(target_staging)
+        target_staging.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target_staging.chmod(0o700)
+    else:
+        target_staging = staging_dir
+        target_staging.mkdir(parents=True, exist_ok=True)
 
     manifest_targets: dict[str, Any] = {}
     temporarily_started: list[BackupTarget] = []
@@ -1835,7 +1889,9 @@ def do_dump(backup_dir: Path, *, start_stopped: bool = False) -> dict[str, Any]:
                         target.container,
                     )
                     continue
-            manifest_targets[target.name] = engine.dump(target, staging_dir, rt)
+            manifest_targets[target.name] = engine.dump(
+                target, target_staging, rt, only_db=only_db
+            )
     finally:
         for target in reversed(temporarily_started):
             logger.info("Stopping temporarily started target '%s'...", target.name)
@@ -1848,13 +1904,13 @@ def do_dump(backup_dir: Path, *, start_stopped: bool = False) -> dict[str, Any]:
         "arch": platform.machine(),
         "targets": manifest_targets,
     }
-    (staging_dir / "manifest.json").write_text(
+    (target_staging / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     logger.info(
         "Staged database dumps in %s (%d target(s)).",
-        staging_dir,
+        target_staging,
         len(manifest_targets),
     )
     return manifest
@@ -2368,6 +2424,261 @@ def cmd_restore(args: argparse.Namespace) -> int:
     return 0
 
 
+ExportMode = Literal["tar", "raw", "dir"]
+
+
+def detect_export_mode(output_path: Path) -> ExportMode:
+    name_lower = output_path.name.lower()
+    if name_lower.endswith((".tar.gz", ".tgz")):
+        return "tar"
+    if name_lower.endswith((".dump", ".rdb")):
+        return "raw"
+    return "dir"
+
+
+def validate_export_destination(
+    output_path: Path, mode: ExportMode, *, force: bool
+) -> None:
+    if mode in {"tar", "raw"}:
+        if output_path.is_dir():
+            raise BackupError(
+                f"Output path '{output_path}' is a directory; expected a file path."
+            )
+        if output_path.exists() and not force:
+            raise BackupError(
+                f"Output file already exists: {output_path} (pass --force to overwrite)."
+            )
+    else:
+        if output_path.exists() and not output_path.is_dir():
+            raise BackupError(
+                f"Output path '{output_path}' exists and is not a directory."
+            )
+        if output_path.is_dir() and any(output_path.iterdir()) and not force:
+            raise BackupError(
+                f"Output directory is not empty: {output_path} (pass --force to overwrite)."
+            )
+
+
+def select_export_targets(
+    manifest: dict[str, Any], target_spec: str
+) -> list[tuple[str, str | None]]:
+    manifest_targets: dict[str, Any] = manifest.get("targets", {})
+    if target_spec == "all":
+        return [(name, None) for name in sorted(manifest_targets)]
+    tname, _, only_db = target_spec.partition(":")
+    if tname not in manifest_targets:
+        avail = ", ".join(sorted(manifest_targets)) or "(none)"
+        raise BackupError(f"Target '{tname}' not found. Available: {avail}")
+    return [(tname, only_db or None)]
+
+
+def filter_manifest_for_export(
+    manifest: dict[str, Any], selected: Sequence[tuple[str, str | None]]
+) -> dict[str, Any]:
+    filtered_targets: dict[str, Any] = {}
+    manifest_targets: dict[str, Any] = manifest.get("targets", {})
+    for tname, only_db in selected:
+        tmeta = dict(manifest_targets[tname])
+        if only_db is not None and tmeta.get("engine") == "postgres":
+            dbs = tmeta.get("databases", {})
+            tmeta["databases"] = {only_db: dbs[only_db]}
+            tmeta.pop("globals", None)
+        filtered_targets[tname] = tmeta
+    return {
+        "schema_version": manifest.get("schema_version", SCHEMA_VERSION),
+        "created_at": manifest.get("created_at"),
+        "hostname": manifest.get("hostname"),
+        "arch": manifest.get("arch"),
+        "targets": filtered_targets,
+    }
+
+
+def materialize_export(
+    source_dir: Path,
+    manifest: dict[str, Any],
+    files: Sequence[dict[str, Any]],
+    output_path: Path,
+    mode: ExportMode,
+) -> None:
+    if mode == "raw":
+        if len(files) != 1:
+            raise BackupError(
+                f"Raw file export ({output_path.name}) requires exactly 1 file, "
+                f"but target resolved to {len(files)} file(s). "
+                "Use a directory or .tar.gz output instead."
+            )
+        src_file = safe_subpath(source_dir, files[0]["path"])
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{output_path.name}.", dir=output_path.parent
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            shutil.copyfile(src_file, tmp_path)
+            os.replace(tmp_path, output_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return
+
+    manifest_json = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    if mode == "tar":
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{output_path.name}.", dir=output_path.parent
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            manifest_src = source_dir / "manifest.json"
+            manifest_src.write_text(manifest_json, encoding="utf-8")
+            with tarfile.open(tmp_path, "w:gz") as tf:
+                tf.add(manifest_src, arcname="manifest.json")
+                for entry in files:
+                    src_file = safe_subpath(source_dir, entry["path"])
+                    tf.add(src_file, arcname=entry["path"])
+            os.replace(tmp_path, output_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return
+
+    output_path.mkdir(parents=True, exist_ok=True)
+    (output_path / "manifest.json").write_text(manifest_json, encoding="utf-8")
+    for entry in files:
+        src_file = safe_subpath(source_dir, entry["path"])
+        dst_file = safe_subpath(output_path, entry["path"])
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_file, dst_file)
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    if args.live and (args.repo or args.snapshot):
+        raise BackupError("--live cannot be combined with --repo or --snapshot.")
+    if args.start_stopped and not args.live:
+        raise BackupError("--start-stopped is only valid with --live.")
+
+    is_tty = sys.stdin.isatty()
+    if args.live:
+        target_spec = args.target
+        if not target_spec:
+            discovered = discover_targets(UNITS_DIR, TARGETS_D_DIR)
+            if not discovered:
+                raise BackupError(
+                    "No database backup targets discovered "
+                    "(add Label=backup.engine=... to .container units or backups/targets.d/*.json)."
+                )
+            if is_tty and len(discovered) > 1:
+                choices: list[tuple[str, str]] = [
+                    ("all (every database target)", "all")
+                ]
+                for t in discovered:
+                    choices.append((f"{t.name} ({t.engine})", t.name))
+                target_spec = prompt_choice("Select target to export:", choices)
+            else:
+                target_spec = "all"
+
+        ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        output_path = (
+            Path(args.output) if args.output else Path(f"quadlets-export-{ts}")
+        )
+        mode = detect_export_mode(output_path)
+        validate_export_destination(output_path, mode, force=args.force)
+
+        backup_dir = get_backup_dir()
+        backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(
+            prefix="quadlets-export-", dir=backup_dir
+        ) as tmp_str:
+            tmp_dir = Path(tmp_str)
+            manifest = do_dump(
+                backup_dir,
+                start_stopped=args.start_stopped,
+                target_spec=target_spec,
+                staging_dir=tmp_dir,
+            )
+            selected = select_export_targets(manifest, target_spec)
+            files: list[dict[str, Any]] = []
+            for tname, only_db in selected:
+                tfiles, _ = collect_step_files(manifest["targets"][tname], only_db)
+                files.extend(tfiles)
+            if mode == "raw" and len(files) != 1:
+                raise BackupError(
+                    f"Raw file export ({output_path.name}) requires exactly 1 file, "
+                    f"but target '{target_spec}' resolved to {len(files)} file(s). "
+                    "Use a directory or .tar.gz output instead."
+                )
+            filtered = filter_manifest_for_export(manifest, selected)
+            materialize_export(tmp_dir, filtered, files, output_path, mode)
+    else:
+        restic_bin = find_restic()
+        restore_ns = argparse.Namespace(
+            repo=args.repo,
+            snapshot=args.snapshot,
+            target=args.target,
+            dry_run=False,
+            yes=bool(args.target),
+        )
+        _repo, client, snap, manifest, target_spec = resolve_restore_inputs(
+            restore_ns, restic_bin=restic_bin, is_tty=is_tty
+        )
+        selected = select_export_targets(manifest, target_spec)
+        files = []
+        verify_plans: list[RestorePlan] = []
+        for tname, only_db in selected:
+            tmeta = manifest["targets"][tname]
+            tfiles, apply_globals = collect_step_files(tmeta, only_db)
+            files.extend(tfiles)
+            verify_plans.append(
+                RestorePlan(
+                    target=BackupTarget(
+                        name=tname,
+                        engine=tmeta["engine"],
+                        runner=tmeta.get("runner", "podman"),
+                        container=tmeta.get("container", tname),
+                    ),
+                    only_db=only_db,
+                    files=tfiles,
+                    total_bytes=sum(int(f.get("bytes", 0)) for f in tfiles),
+                    apply_globals=apply_globals,
+                    dependent_services=[],
+                    active_dependents=[],
+                )
+            )
+
+        snap_id = snap.get("short_id") or snap["id"][:8]
+        output_path = (
+            Path(args.output) if args.output else Path(f"quadlets-export-{snap_id}")
+        )
+        mode = detect_export_mode(output_path)
+        validate_export_destination(output_path, mode, force=args.force)
+        if mode == "raw" and len(files) != 1:
+            raise BackupError(
+                f"Raw file export ({output_path.name}) requires exactly 1 file, "
+                f"but target '{target_spec}' resolved to {len(files)} file(s). "
+                "Use a directory or .tar.gz output instead."
+            )
+
+        backup_dir = get_backup_dir()
+        backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        include_paths = [entry["path"] for entry in files]
+        with tempfile.TemporaryDirectory(
+            prefix="quadlets-export-", dir=backup_dir
+        ) as tmp_str:
+            tmp_dir = Path(tmp_str)
+            client.extract(snap, tmp_dir, include_paths=include_paths)
+            verify_extracted_files(tmp_dir, verify_plans)
+            filtered = filter_manifest_for_export(manifest, selected)
+            materialize_export(tmp_dir, filtered, files, output_path, mode)
+
+    total_bytes = sum(int(f.get("bytes", 0)) for f in files)
+    print(
+        f"Exported {len(files)} file(s) ({format_bytes(total_bytes)}) to {output_path}"
+    )
+    return 0
+
+
 def cmd_schedule(args: argparse.Namespace) -> int:
     systemd_dir = systemd_user_dir()
     rendered_units = (
@@ -2500,6 +2811,35 @@ def build_parser() -> argparse.ArgumentParser:
         "--yes", "-y", action="store_true", help="Skip interactive confirmation prompt."
     )
 
+    p_export = sub.add_parser(
+        "export",
+        help="Export database dump(s) from a restic snapshot or live containers (--live).",
+    )
+    p_export.add_argument(
+        "--live",
+        action="store_true",
+        help="Dump directly from live containers instead of a restic snapshot.",
+    )
+    p_export.add_argument("--repo", help="Repository name (snapshot mode).")
+    p_export.add_argument("--snapshot", help="Snapshot ID or 'latest' (snapshot mode).")
+    p_export.add_argument("--target", help="Target: all, <target>, or <target>:<db>.")
+    p_export.add_argument(
+        "-o",
+        "--output",
+        help="Output path (.tar.gz/.tgz archive, .dump/.rdb raw file, or directory).",
+    )
+    p_export.add_argument(
+        "--start-stopped",
+        action="store_true",
+        help="Temporarily start stopped DB targets during --live export.",
+    )
+    p_export.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Overwrite an existing output file or non-empty directory.",
+    )
+
     p_sched = sub.add_parser(
         "schedule",
         help="Install or disable daily backup and weekly verify systemd timers.",
@@ -2546,6 +2886,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "verify": cmd_verify,
         "inspect": cmd_inspect,
         "restore": cmd_restore,
+        "export": cmd_export,
         "schedule": cmd_schedule,
         "dump": cmd_dump,
         "cleanup": cmd_cleanup,

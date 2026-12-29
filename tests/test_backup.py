@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -855,6 +858,275 @@ class TestScheduleDisable(unittest.TestCase):
                 (systemd_user / "quadlets-backup-verify.timer").resolve(),
                 (systemd_src / "quadlets-backup-verify.timer").resolve(),
             )
+
+
+class TestBackupExport(unittest.TestCase):
+    def test_detect_mode_and_validate_destination(self) -> None:
+        self.assertEqual(backup.detect_export_mode(Path("out.tar.gz")), "tar")
+        self.assertEqual(backup.detect_export_mode(Path("out.tgz")), "tar")
+        self.assertEqual(backup.detect_export_mode(Path("app.dump")), "raw")
+        self.assertEqual(backup.detect_export_mode(Path("dump.rdb")), "raw")
+        self.assertEqual(backup.detect_export_mode(Path("out-dir")), "dir")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            existing_file = root / "app.dump"
+            existing_file.write_bytes(b"old")
+            with self.assertRaises(backup.BackupError):
+                backup.validate_export_destination(existing_file, "raw", force=False)
+            backup.validate_export_destination(existing_file, "raw", force=True)
+
+            non_empty = root / "dir"
+            non_empty.mkdir()
+            (non_empty / "x").write_text("hi", encoding="utf-8")
+            with self.assertRaises(backup.BackupError):
+                backup.validate_export_destination(non_empty, "dir", force=False)
+            backup.validate_export_destination(non_empty, "dir", force=True)
+
+    def test_snapshot_export_raw_tar_and_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dump_bytes = b"PGDMP-forgejo-payload"
+            globals_bytes = b"-- globals\n"
+            manifest = {
+                "schema_version": 1,
+                "created_at": "2026-12-29T03:15:00+07:00",
+                "hostname": "vps",
+                "arch": "aarch64",
+                "targets": {
+                    "postgres": {
+                        "engine": "postgres",
+                        "runner": "podman",
+                        "container": "postgres",
+                        "globals": {
+                            "path": "targets/postgres/globals.sql",
+                            "bytes": len(globals_bytes),
+                            "sha256": hashlib.sha256(globals_bytes).hexdigest(),
+                        },
+                        "databases": {
+                            "forgejo": {
+                                "owner": "forgejo",
+                                "path": "targets/postgres/dbs/forgejo.dump",
+                                "bytes": len(dump_bytes),
+                                "sha256": hashlib.sha256(dump_bytes).hexdigest(),
+                            }
+                        },
+                    }
+                },
+            }
+            fake_repo = backup.RepoConfig(
+                name="local",
+                env_path=root / "local.env.local",
+                enabled=True,
+                repository="/srv/r",
+                display_repository="/srv/r",
+            )
+            fake_snap = {"id": "abcdef123456", "short_id": "abcdef12", "paths": ["/s"]}
+            fake_client = mock.MagicMock(spec=backup.ResticClient)
+
+            def fake_extract(
+                _snap: dict, out_dir: Path, include_paths: list[str]
+            ) -> None:
+                for rel in include_paths:
+                    dst = out_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(
+                        dump_bytes if rel.endswith(".dump") else globals_bytes
+                    )
+
+            fake_client.extract.side_effect = fake_extract
+
+            # 1. Raw single-DB .dump export
+            raw_out = root / "forgejo.dump"
+            args_raw = argparse.Namespace(
+                live=False,
+                repo="local",
+                snapshot="latest",
+                target="postgres:forgejo",
+                output=str(raw_out),
+                start_stopped=False,
+                force=False,
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    backup, "find_restic", return_value="/usr/bin/restic"
+                ),
+                mock.patch.object(backup, "get_backup_dir", return_value=root / "bkp"),
+                mock.patch.object(
+                    backup,
+                    "resolve_restore_inputs",
+                    return_value=(
+                        fake_repo,
+                        fake_client,
+                        fake_snap,
+                        manifest,
+                        "postgres:forgejo",
+                    ),
+                ),
+                redirect_stdout(buf),
+            ):
+                rc = backup.cmd_export(args_raw)
+            self.assertEqual(rc, 0)
+            self.assertEqual(raw_out.read_bytes(), dump_bytes)
+
+            # 2. Archive (.tar.gz) export contains filtered manifest + dump
+            tar_out = root / "forgejo.tar.gz"
+            args_tar = argparse.Namespace(
+                live=False,
+                repo="local",
+                snapshot="latest",
+                target="postgres:forgejo",
+                output=str(tar_out),
+                start_stopped=False,
+                force=False,
+            )
+            with (
+                mock.patch.object(
+                    backup, "find_restic", return_value="/usr/bin/restic"
+                ),
+                mock.patch.object(backup, "get_backup_dir", return_value=root / "bkp"),
+                mock.patch.object(
+                    backup,
+                    "resolve_restore_inputs",
+                    return_value=(
+                        fake_repo,
+                        fake_client,
+                        fake_snap,
+                        manifest,
+                        "postgres:forgejo",
+                    ),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_tar = backup.cmd_export(args_tar)
+            self.assertEqual(rc_tar, 0)
+            with tarfile.open(tar_out, "r:gz") as tf:
+                names = sorted(tf.getnames())
+                self.assertEqual(
+                    names, ["manifest.json", "targets/postgres/dbs/forgejo.dump"]
+                )
+                mf_file = tf.extractfile("manifest.json")
+                assert mf_file is not None
+                mf = json.loads(mf_file.read().decode("utf-8"))
+                self.assertNotIn("globals", mf["targets"]["postgres"])
+
+            # 3. Raw export rejects multi-file target (all -> globals.sql + forgejo.dump)
+            args_bad_raw = argparse.Namespace(
+                live=False,
+                repo="local",
+                snapshot="latest",
+                target="all",
+                output=str(root / "bad.dump"),
+                start_stopped=False,
+                force=False,
+            )
+            with (
+                mock.patch.object(
+                    backup, "find_restic", return_value="/usr/bin/restic"
+                ),
+                mock.patch.object(
+                    backup,
+                    "resolve_restore_inputs",
+                    return_value=(fake_repo, fake_client, fake_snap, manifest, "all"),
+                ),
+                self.assertRaises(backup.BackupError),
+            ):
+                backup.cmd_export(args_bad_raw)
+
+    def test_live_export_scoped_single_db_and_flag_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Flag guards
+            with self.assertRaises(backup.BackupError):
+                backup.cmd_export(
+                    argparse.Namespace(
+                        live=True,
+                        repo="local",
+                        snapshot=None,
+                        target="all",
+                        output=None,
+                        start_stopped=False,
+                        force=False,
+                    )
+                )
+            with self.assertRaises(backup.BackupError):
+                backup.cmd_export(
+                    argparse.Namespace(
+                        live=False,
+                        repo=None,
+                        snapshot=None,
+                        target="all",
+                        output=None,
+                        start_stopped=True,
+                        force=False,
+                    )
+                )
+
+            # Live export works without restic and writes directory output
+            dir_out = root / "exported"
+
+            def fake_do_dump(
+                _bkp_dir: Path,
+                *,
+                start_stopped: bool = False,
+                target_spec: str = "all",
+                staging_dir: Path | None = None,
+            ) -> dict:
+                assert staging_dir is not None
+                assert target_spec == "postgres:app"
+                p = staging_dir / "targets" / "postgres" / "dbs" / "app.dump"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"PGDMP-live")
+                return {
+                    "schema_version": 1,
+                    "created_at": "2026-12-29T10:00:00+07:00",
+                    "hostname": "vps",
+                    "arch": "aarch64",
+                    "targets": {
+                        "postgres": {
+                            "engine": "postgres",
+                            "runner": "podman",
+                            "container": "postgres",
+                            "databases": {
+                                "app": {
+                                    "owner": "app",
+                                    "path": "targets/postgres/dbs/app.dump",
+                                    "bytes": 10,
+                                    "sha256": hashlib.sha256(b"PGDMP-live").hexdigest(),
+                                }
+                            },
+                        }
+                    },
+                }
+
+            args_live = argparse.Namespace(
+                live=True,
+                repo=None,
+                snapshot=None,
+                target="postgres:app",
+                output=str(dir_out),
+                start_stopped=False,
+                force=False,
+            )
+            with (
+                mock.patch.object(
+                    backup,
+                    "find_restic",
+                    side_effect=AssertionError("restic not needed"),
+                ),
+                mock.patch.object(backup, "get_backup_dir", return_value=root / "bkp"),
+                mock.patch.object(backup, "do_dump", side_effect=fake_do_dump),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = backup.cmd_export(args_live)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                (dir_out / "targets" / "postgres" / "dbs" / "app.dump").read_bytes(),
+                b"PGDMP-live",
+            )
+            self.assertTrue((dir_out / "manifest.json").is_file())
 
 
 if __name__ == "__main__":
